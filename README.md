@@ -1,0 +1,251 @@
+# Qt Metadata Recovery
+
+Recover the Qt classes of a binary from the metadata `moc` generates: class names and
+hierarchy, signals, slots, invokable methods and constructors with their signatures,
+properties, enums, flags and class infos. Then label and type the tables, name the
+functions `qt_static_metacall` dispatches to, and connect signals to the slots they reach.
+
+No RTTI and no symbols are needed. ELF, PE and Mach-O binaries built with Qt 5.0 to 6.9
+and later (moc output revisions 7 to 13) are supported, for 32- and 64-bit and for both
+byte orders.
+
+```cpp
+// moc revision 13 (Qt 6.9 or later), staticMetaObject at 0x140007620, qt_static_metacall at 0x140001ed0
+class Counter : public QObject
+{
+    Q_OBJECT
+    Q_CLASSINFO("Author", "qt-meta fixture")
+    Q_PROPERTY(int value READ value WRITE setValue RESET resetValue NOTIFY valueChanged)
+    Q_PROPERTY(int level READ level WRITE setLevel NOTIFY levelChanged REVISION(3))
+public:
+    enum Mode { Off = 0, On = 1, Auto = 7 };
+    Q_ENUM(Mode)
+    enum class Wide : quint64 { Low = 0x1, High = 0x10000000000 };
+    Q_DECLARE_FLAGS(Wides, Wide)
+    Q_FLAG(Wides)
+    Q_INVOKABLE Counter(QObject* parent = {});
+    Q_INVOKABLE int add(int a, int b = {}) const;
+Q_SIGNALS:
+    void valueChanged(int newValue);
+public Q_SLOTS:
+    void setValue(int value);
+};
+```
+
+*(An excerpt of Show Class Declarations on a stripped Windows build of the test program.)*
+
+## Why
+
+Qt programs dispatch most of their behaviour through the meta-object system: signals reach
+slots through `QMetaObject::activate`, and `qt_static_metacall` calls the slots by index.
+Without the class metadata a reverse engineer sees anonymous functions behind a switch and
+no link between a signal and its slots. Binary Ninja has no built-in support for this
+metadata. Others came first and showed how useful it is: Daniel Pistelli's
+[Qt Internals & Reversing](https://ntcore.com/files/qtrev.htm) described the meta-object
+data and shipped an IDA script for it in the Qt 4 days, and more recent tools recover it in
+other disassemblers: [QtREAnalyzer](https://github.com/diommsantos/QtREAnalyzer) for Ghidra,
+[QtRE](https://github.com/OSUSecLab/QtRE), a Ghidra headless analyzer that accompanies a USENIX
+Security 2023 paper on Qt binary analysis, and [QtMetaParser](https://github.com/fjqisba/QtMetaParser)
+for IDA. This extension brings the same kind of recovery to Binary Ninja; it finds the meta
+objects without RTTI or symbols and reads every moc output revision of Qt 5 and Qt 6 in all
+three executable formats.
+
+## Installation
+
+Clone this repository into your Binary Ninja user plugins folder (**Plugins > Open Plugin
+Folder...**) and restart Binary Ninja:
+
+```
+git clone https://github.com/y637F9QQ2x/qt-meta
+```
+
+The folder name does not matter. There are no dependencies beyond the Python standard
+library and Binary Ninja's Python 3 (3.10 or newer); Binary Ninja build 10601 or newer is
+required.
+
+## Usage
+
+All commands are under **Plugins > Qt Metadata Recovery** and in the command palette. The
+commands that read the whole view run in the background with Cancel, and the changes of a
+command are one undo step.
+
+| Command | What it does |
+| --- | --- |
+| Recover All | Everything below: labels and types the meta objects and tables, names and types the methods, adds the connection comments and references, and shows the report. |
+| Label Meta Objects | Names and types each `Class::staticMetaObject`, `qt_meta_stringdata_Class`, `qt_meta_data_Class` and `Class::qt_static_metacall`, and comments the meta objects. |
+| Name Methods | Names (and, where unambiguous, types) the signal, slot, invokable, constructor and property accessor functions. |
+| Add Connection References | Comments `connect()` calls and emits and adds signal-to-slot cross-references. |
+| Show Report (No Changes) | Reports the classes, the hierarchy and every table address without changing the view. |
+| Show Class Declarations | Shows the classes as C++ declarations (base classes first). |
+| Export Metadata... | Saves the classes, the named functions and the connections as JSON. |
+| Parse Meta Object Here | Decodes the `QMetaObject` at the current address (for a meta object the search missed); the checks are lenient and newer revisions are read with the revision 13 rules. |
+| Remove [qt-meta] Comments | Removes the comment lines this extension added (other comment text is kept). |
+
+Names are only given where nothing but an analysis default (`sub_...`, `data_...`) is
+there, so names from symbols, debug information or yourself are kept; data you typed
+yourself is not retyped.
+
+## How the meta objects are found
+
+1. **Data arrays.** Every 4-byte aligned position whose 14 ints look like the
+   `QMetaObjectPrivate` header that starts every `qt_meta_data_Class` array (a known
+   revision, small indices and counts, table offsets that are zero exactly for empty
+   tables, at most as many signals as methods) is a candidate. The data sections are
+   searched with a byte pattern in 1 MiB windows.
+2. **Records.** Every pointer-aligned slot of the data segments that holds a candidate's
+   address is tried as the `data` field of a `QMetaObject` in each layout the revision
+   allows. A record is kept when its string table and its data array decode completely:
+   every string index and table offset in range, only known flag bits, built-in types
+   below the user-type range, the end-of-data marker in place, a null `extradata`, a
+   `static_metacall` pointing to code and a C++ class name.
+3. **Symbols and links.** Slots that hold the address of an imported
+   `Base::staticMetaObject` are tried as superclass fields, local `staticMetaObject`
+   symbols are tried directly, and superclass, getter and related-meta-object links are
+   followed both ways, so classes outside the searched sections are found too.
+
+Both string table formats are decoded: the Qt 5 `QByteArrayData` array (24-byte headers on
+64-bit targets, 16 on 32-bit ones) and the Qt 6 offset/size pairs. The data array is read
+through its table offsets, so the different table order of revision 13 needs no special
+case; per-revision differences (method entry size, the Qt 5 property notify and revision
+arrays, the enum alias field of revision 8, the method revision that moved in front of the
+parameter block in revision 13, 64-bit enum values) are handled.
+
+### Superclasses
+
+| Link | Resolved through |
+| --- | --- |
+| A pointer to another meta object of the binary | the recovered class at that address |
+| A pointer to an imported meta object (ELF, Mach-O) | the extern symbol `Base::staticMetaObject` |
+| A pointer to an import slot (GOT/IAT) | the import symbol of the slot |
+| Qt 6 on Windows: `{nullptr, getter}` | the getter's code (`lea`/`mov` on x86-64 and x86, `adrp` + `add`/`ldr` on AArch64, through jump thunks; `return nullptr` getters mean no base) |
+| Qt 5 on Windows: null, written at start-up | the dynamic initializer that stores it (from the code references to the meta object) |
+
+On Windows Qt 6 compiles `QMetaObject::SuperData` as two pointers (a direct one, null when a
+getter is used, and the getter), so meta objects there have eight fields instead of seven;
+the format decides the layout, and a binary of unknown format is decided by the evidence.
+
+## Naming and typing the methods
+
+* **Signals.** Each signal body calls `QMetaObject::activate(this, &Class::staticMetaObject,
+  index, args)`. A small function whose activate calls all name one signal is that signal;
+  any other activate call is commented as an emit.
+* **qt_static_metacall.** Its High Level IL is walked for the `switch (_id)` (or `if (_id ==
+  k)` chain) under each `_c == QMetaObject::Call` branch: `InvokeMetaMethod` case *i* calls
+  method *i*, `ReadProperty`/`WriteProperty`/`ResetProperty` case *i* calls property *i*'s
+  accessors, `CreateInstance` and `ConstructInPlace` (Qt 6.5 and later) case *i* call
+  constructor *i*. The first call to a function of the binary (not an import) in a case is
+  taken, leaving out calls whose arguments are all constants (`operator new(size)`, which
+  MSVC and static builds link into the binary): a method call always passes `this`. Calls
+  through the vtable (virtual slots) and inlined slots are not named.
+* **Types.** `qt_static_metacall` gets `void (QObject* _o, QMetaObjectCall _c, int32_t _id,
+  void** _a)`. A method gets a prototype with `this` first when its parameter passing is
+  unambiguous: integers, floating point, enums and flags, pointers, and the Qt classes that
+  are never trivially copyable and so are passed through a pointer (`QString`, `QVariant`,
+  `QList<...>`, ...). Because moc normalizes `const T &` to `T`, other class types (which
+  may be passed by value in registers or on the stack) leave the method named but untyped;
+  so do class parameters of 32-bit MSVC builds, which copy a class passed by value into the
+  argument area. Class return values use the hidden result pointer of the C++ ABI: after
+  `this` for MSVC, before it for the Itanium ABI of GCC and Clang (MinGW builds of Windows
+  programs included: the symbol mangling tells the two apart), and methods whose result
+  pointer travels in a register of its own (AArch64) are left untyped. 32-bit Windows
+  methods are `__thiscall`.
+
+## Connections
+
+* **SIGNAL()/SLOT() strings** are reliable: `"2valueChanged(int)"` and `"1show(int)"` passed
+  to one call are one `connect`. The strings are paired by the call that takes them and
+  their position in its argument list (the signal comes first), read from the High Level
+  IL, so the order the compiler loads them in does not matter. Where the IL does not show
+  the call, a SIGNAL() string is paired with the next string of the same function in
+  argument order (32-bit x86 pushes the arguments right to left, so the slot string comes
+  first in the code there). The signatures are matched against every recovered class (ignoring
+  what Qt's normalization ignores, such as `const &` and integer typedefs). The connect site
+  gets a comment (with the source location that debug builds embed) and references to the
+  signal and slot functions.
+* **Pointer-to-member connects** (`connect(a, &A::sig, b, &B::slot)`) are a best effort:
+  an instruction that takes the address of a known signal function, near one that takes
+  the address of another known method, is paired with it. The signal addresses that
+  `qt_static_metacall` compares against (its `IndexOfMethod` branch) are left out.
+* When both functions are known, the signal's `QMetaObject::activate` call gets a
+  cross-reference to the slot, so the slot's callers show the signals that reach it.
+
+## Settings
+
+Under **Settings > Qt Metadata Recovery**:
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| Name meta objects and tables | on | Names the meta objects, string tables and data arrays. |
+| Type meta objects and tables | on | Defines `QMetaObject` (or `QtMetaObject` when a `QMetaObject` type from elsewhere exists) and the `QtMoc*` table structs, and applies them; the data array is cut into typed tables. |
+| Comment meta objects | on | Comments each meta object with its class, base class and member counts. |
+| Name methods | on | Names `qt_static_metacall` and the functions it dispatches to, and the signal functions. |
+| Type methods | on | Gives those functions prototypes where the parameter passing is unambiguous. |
+| Connection references | on | Comments connect calls and emits and adds the signal-to-slot references. |
+| Show report | on | Shows the Markdown report after recovery. |
+| Maximum classes | 50000 | Stops after this many meta objects. |
+| Run automatically | off | Runs Recover All when the initial analysis of a new binary finishes (binaries without Qt metadata and binaries recovered before are left alone). |
+
+## Limitations
+
+* Dynamic meta objects (built at run time with `QMetaObjectBuilder`, as QML does) are not in
+  the file and are not recovered.
+* Property accessor names are not stored in the metadata. Show Class Declarations uses the
+  names it found in `qt_static_metacall`, `setX` when the `StdCppSet` flag guarantees it,
+  and the Qt naming convention otherwise; default argument values are shown as `= {}`.
+* Pointer-to-member connects and the method switch analysis depend on Binary Ninja's IL and
+  on the compiler not inlining the calls.
+* In a statically linked binary, a property case that only copies a member (a `MEMBER`
+  property of a class type) calls a Qt library function, such as `QString`'s assignment;
+  that function can be taken for the accessor. A function claimed for several members keeps
+  one name, and the conflict is logged.
+
+## Development
+
+The parsers live in `qt_meta/core/` and use only the Python standard library: the memory
+model (`memory`), the string tables (`strings`), the data arrays (`moc`), the meta-object
+records (`metaobject`), symbol names (`symbols`), getter decoding (`getters`), the search
+(`scan`, `recover`), link resolution (`resolve`), connections (`connect`), method binding and
+prototypes (`metacall`), C declarations (`cgen`) and reports (`report`).
+`qt_meta/bn_adapter.py` turns a view into core inputs, collects the IL evidence and applies
+the results; `qt_meta/plugin.py` registers the commands and settings.
+
+```
+python -m pytest tests/
+python -m coverage run -m pytest tests/ && python -m coverage report
+```
+
+The tests run against a fake `binaryninja` module in `tests/fake_binaryninja/`, which models
+views, symbols, types (with a small C parser that computes struct sizes), functions, call
+parameters, referenced constants and High Level IL trees. `tests/test_api_conformance.py`
+compares the fake's signatures, attributes, enum values and HLIL operand names, and every
+API name and method the plugin uses, with the Python sources of an installed Binary Ninja
+(set `BN_PYTHON_API` to a specific installation); it is skipped where none is found.
+
+`tests/data/` holds real moc output: the test program in `tests/fixtures/` compiled with
+Qt 5.15, 6.2, 6.5, 6.8, 6.9 and 6.12 for x86-64, x86, AArch64 and s390x Linux and for 64-
+and 32-bit Windows, reduced to the mapped data (see `tests/data/PROVENANCE.md`). Synthetic
+data arrays for every revision come from an independent moc emulator (`tests/mocgen.py`),
+which also feeds the seeded fuzz tests and the Mach-O layout tests (tables and C strings in
+sections of the executable `__TEXT` segment). Set `QT_META_REAL_BINARIES` to a directory of Qt
+binaries (or `os.pathsep`-separated files) to check that every exported `staticMetaObject`
+is found. The core keeps more than 90% line and branch coverage.
+
+## Prior art
+
+* [Qt Internals & Reversing](https://ntcore.com/files/qtrev.htm) by Daniel Pistelli (2008),
+  an article on the meta-object data of Qt 4 with an IDAPython script that displays it.
+* [QtREAnalyzer](https://github.com/diommsantos/QtREAnalyzer), a Ghidra extension to
+  reverse-engineer Qt binaries.
+* [QtRE](https://github.com/OSUSecLab/QtRE) (Apache-2.0), a Ghidra headless analyzer for Qt
+  binaries, from "Egg Hunt in Tesla Infotainment: A First Look at Reverse Engineering of Qt
+  Binaries" (USENIX Security 2023).
+* [QtMetaParser](https://github.com/fjqisba/QtMetaParser) (MIT), an IDA plugin that parses Qt
+  metadata.
+
+This extension is an independent implementation: no code of these projects is included.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The struct layouts and constants come from the public qtbase
+headers (`qtmocconstants.h`, `qmetaobject_p.h`, `qobjectdefs.h`, `qmetatype.h`); no Qt code
+is included.

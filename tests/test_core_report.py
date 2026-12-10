@@ -1,0 +1,145 @@
+from __future__ import annotations
+
+import json
+
+from qt_meta.core import constants as C
+from qt_meta.core.connect import ConnectEdge, MethodRef
+from qt_meta.core.metacall import Binding
+from qt_meta.core.model import QtMetadata
+from qt_meta.core.recover import AnalysisOptions, analyze_image
+from qt_meta.core import report
+from qt_meta.core.report import (COMMENT_PREFIX, class_comment, class_declaration, declarations_text,
+                                 merge_comment, metadata_export, metadata_markdown, metadata_plaintext,
+                                 metadata_summary, revision_text, strip_comment)
+
+from mocgen import FClass, FMethod, FProperty, ImageBuilder
+from qtfixtures import load
+
+
+def fixture_md(name="qt693-pe-x86_64"):
+    fx = load(name)
+    return analyze_image(fx.image(), symbols=fx.symbols(), options=AnalysisOptions(layouts=fx.layouts,
+                                                                                  runtime_links=fx.windows),
+                         arch=fx.arch)
+
+
+def test_comments():
+    assert merge_comment("", ["a", "b"]) == f"{COMMENT_PREFIX} a\n{COMMENT_PREFIX} b"
+    assert merge_comment(f"user\n{COMMENT_PREFIX} old", ["new"]) == f"user\n{COMMENT_PREFIX} new"
+    assert merge_comment("user", []) == "user" and merge_comment(None, []) == ""
+    assert strip_comment(f"{COMMENT_PREFIX} x\nkeep") == "keep" and strip_comment(None) == ""
+
+
+def test_revision_text():
+    assert revision_text(2, 5) == "2" and revision_text(0xFF02, 6) == "2"
+    assert revision_text(0x0102, 6) == "1, 2" and revision_text(0x01FF, 6) == "1"
+    assert revision_text(0x10000, 6) == "65536"
+
+
+def test_declarations_of_the_fixture():
+    md = fixture_md()
+    text = declarations_text(md)
+    assert text.index("class Counter : public QObject") < text.index("class Worker : public Counter")
+    assert text.index("class Point\n") < text.index("class Point3 : public Point")
+    counter = class_declaration(md.find("Counter"))
+    for line in ('    Q_CLASSINFO("Author", "qt-meta fixture")',
+                 "    Q_PROPERTY(int value READ value WRITE setValue RESET resetValue NOTIFY valueChanged)",
+                 "    Q_PROPERTY(double ratio READ ratio CONSTANT)",
+                 "    Q_PROPERTY(int level READ level WRITE setLevel NOTIFY levelChanged REVISION(3))",
+                 "    enum Mode { Off = 0, On = 1, Auto = 7 };", "    Q_ENUM(Mode)",
+                 "    Q_DECLARE_FLAGS(Options, Option)", "    Q_FLAG(Options)",
+                 "    enum class Wide : quint64 { Low = 0x1, High = 0x10000000000 };",
+                 "    Q_INVOKABLE Counter(QObject* parent = {});", "    Q_INVOKABLE int add(int a, int b = {}) const;",
+                 "    Q_REVISION(2) Q_INVOKABLE void revisioned(qlonglong big);", "Q_SIGNALS:",
+                 "    void valueChanged(int newValue);", "public Q_SLOTS:", "    void setMode(Counter::Mode mode);"):
+        assert line in counter.splitlines(), line
+    worker = class_declaration(md.find("fx::Worker"))
+    assert worker.splitlines()[1] == "namespace fx {" and "protected Q_SLOTS:" in worker and worker.endswith("}")
+    namespace = class_declaration(md.find("fx"))
+    assert "Q_NAMESPACE" in namespace and "enum class Channel { Red = 1, Green = 2, Blue = 4 };" in namespace
+    assert "Q_ENUM_NS(Channel)" in namespace
+    assert "Q_GADGET" in class_declaration(md.find("Point"))
+
+
+def test_property_flags_and_accessors():
+    builder = ImageBuilder()
+    flags6 = C.PROP_READABLE | C.PROP_WRITABLE | C.PROP_USER | C.PROP_FINAL | C.PROP_REQUIRED | C.PROP_BINDABLE
+    builder.add_class(FClass("P", signals=[FMethod("ch")], properties=[
+        FProperty("hidden", "int", flags=flags6),
+        FProperty("base", "int", notify_unresolved="objectNameChanged",
+                  flags=C.PROP_READABLE | C.PROP_DESIGNABLE | C.PROP_SCRIPTABLE | C.PROP_STORED)],
+        infos=[("K", "V")]), 12)
+    builder.add_class(FClass("Q5", properties=[FProperty("r", "int", flags=C.PROP_READABLE | C.PROP_RESOLVE_STORED |
+                                                         C.PROP_DESIGNABLE | C.PROP_SCRIPTABLE)]), 8)
+    md = analyze_image(builder.image())
+    cls = md.find("P")
+    binding = Binding(0x10, "P", "WRITE accessor", "putHidden", "medium", "case 0", None, cls.moc.properties[0])
+    text = class_declaration(cls, [binding])
+    assert ("Q_PROPERTY(int hidden READ hidden WRITE putHidden DESIGNABLE false SCRIPTABLE false STORED false "
+            "USER true FINAL REQUIRED BINDABLE bindableHidden)") in text
+    assert "Q_PROPERTY(int base READ base NOTIFY objectNameChanged)" in text
+    assert "Q_PROPERTY(int r READ r)" in class_declaration(md.find("Q5"))
+
+
+def test_comment_lines():
+    md = fixture_md()
+    lines = class_comment(md.find("Counter"))
+    assert lines[0] == "Q_OBJECT Counter : QObject"
+    assert lines[1].startswith("moc revision 13 (Qt 6.9 or later); 5 signals, 6 slots, 5 invokables")
+    assert class_comment(md.find("fx"))[0] == "Q_NAMESPACE fx"
+
+
+def test_markdown_and_plaintext():
+    md = fixture_md()
+    counter = md.find("Counter")
+    bindings = [Binding(counter.static_metacall, "Counter", "signal", "valueChanged", "high", "activate",
+                        counter.moc.methods[0])]
+    sig = MethodRef("Counter", 0, "signal", "valueChanged(int)")
+    edges = [ConnectEdge("string", 1, 0x1234, "SIGNAL(valueChanged(int))", "SLOT(show(int))", (sig,), ())]
+    text = metadata_markdown(md, "Report", applied=[("Symbols named", "3")], bindings=bindings, edges=edges)
+    assert text.startswith("# Report") and "| Classes | 6 (4 Q_OBJECT, 2 Q_GADGET, 1 Q_NAMESPACE) |" not in text
+    assert "| Classes | 6 (3 Q_OBJECT, 2 Q_GADGET, 1 Q_NAMESPACE) |" in text
+    assert "## Changes" in text and "## Class hierarchy" in text and "- QObject (external)" in text
+    assert "  - Counter" in text and "    - fx::Worker" in text and "## Connections" in text
+    assert "`Counter::valueChanged`" in text and "```cpp" in text
+    plain = metadata_plaintext(md, "Report", applied=[("Symbols named", "3")], bindings=bindings, edges=edges)
+    assert plain.startswith("Report\n======") and "Connections:" in plain and "Class hierarchy:" in plain
+    empty = QtMetadata((), 8, False, ("a warning",))
+    assert "No Qt meta objects were found" in metadata_markdown(empty, "R") and "## Warnings" in \
+        metadata_markdown(empty, "R")
+    assert "No Qt meta objects were found." in metadata_plaintext(empty, "R") and "Warnings:" in \
+        metadata_plaintext(empty, "R")
+
+
+def test_report_cap(monkeypatch):
+    monkeypatch.setattr(report, "MAX_REPORT_CLASSES", 2)
+    text = metadata_markdown(fixture_md(), "R")
+    assert "4 more classes are in the export." in text
+
+
+def test_export_and_summary():
+    md = fixture_md()
+    counter = md.find("Counter")
+    bindings = [Binding(0x1000, "Counter", "slot", "setValue", "medium", "case 5", counter.moc.methods[5])]
+    data = metadata_export(md, bindings=bindings, edges=[ConnectEdge("string", 1, 2, "a", "b")], tool_version="1.0.0")
+    text = json.dumps(data)
+    assert json.loads(text)["version"] == "1.0.0" and len(data["classes"]) == 6
+    exported = next(c for c in data["classes"] if c["name"] == "Counter")
+    assert exported["superclass"] == {"name": "QObject", "kind": "external", "address": exported["superclass"]["address"],
+                                      "via": "getter, import slot"}
+    assert exported["methods"][5]["function"] == 0x1000 and exported["methods"][0]["function"] is None
+    assert exported["methods"][11]["flags"] == ["Const"] and exported["enums"][2]["flags"] == ["Flag", "Scoped",
+                                                                                              "64Bit"]
+    assert exported["properties"][0]["notify"] == "valueChanged(int)"
+    assert data["functions"][0]["name"] == "Counter::setValue" and data["connections"][0]["signal"] == "a"
+    summary = metadata_summary(md)
+    assert summary["classes"] == 6 and summary["revisions"] == [13] and summary["externals"] == ["QObject"]
+    assert summary["layouts"] == ["qt6-indirect"] and [counter.address, "Counter"] in summary["meta_objects"]
+
+
+def test_qt5_declarations():
+    md = fixture_md("qt5152-elf-x86_64")
+    counter = class_declaration(md.find("Counter"))
+    assert "Q_REVISION(2) Q_INVOKABLE void revisioned(qlonglong big);" in counter
+    assert "Q_PROPERTY(int level READ level WRITE setLevel NOTIFY levelChanged REVISION(3))" in counter
+    assert "int add(int a, int b = {});" in counter  # Qt 5 does not record const

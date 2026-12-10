@@ -1,0 +1,1053 @@
+"""Binary Ninja glue: turn a view into core inputs, collect IL evidence and write the results back."""
+
+from __future__ import annotations
+
+import dataclasses
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
+
+import binaryninja as bn
+
+from .core.cgen import data_spans, type_source
+from .core.connect import AddressUse, ConnectEdge, MethodRef, StringUse
+from .core.errors import AnalysisCancelled
+from .core.memory import MemoryImage, Region
+from .core.metacall import (Abi, ActivateCall, Binding, DispatchCase, EmitNote, enum_type_map, method_prototype,
+                            static_metacall_prototype)
+from .core.metaobject import Layout
+from .core.model import EXTERNAL, INTERNAL, NONE, RUNTIME, QtClass, QtMetadata
+from .core.recover import AnalysisOptions, layouts_for_format
+from .core.report import COMMENT_PREFIX, class_comment, merge_comment, metadata_summary, strip_comment
+from .core.resolve import Resolver
+from .core.signatures import SignalSlotString, find_signal_slot_strings
+from .core.strings import QT5
+from .core.symbols import (DATA, EXTERNAL as SYM_EXTERNAL, FUNCTION, IMPORT_FUNCTION, IMPORT_SLOT, ITANIUM, Symbol,
+                           SymbolTable, is_activate_symbol, mangling_scheme, meta_class_from_symbol)
+
+__all__ = [
+    "ApplyOptions", "ApplySummary", "LOGGER_NAME", "METADATA_KEY", "ViewInputs", "activate_calls", "address_uses",
+    "apply_bindings", "apply_connections", "apply_metadata", "arch_name", "define_qt_types", "dispatch_cases",
+    "image_from_view", "is_default_name", "is_internal_function", "is_windows", "log", "method_functions",
+    "method_refs", "remove_comments", "resolve_runtime_links", "scan_ranges", "show_message", "show_report",
+    "string_uses", "ui_enabled", "view_abi", "view_arch", "view_format", "view_inputs", "view_symbols",
+]
+
+LOGGER_NAME = "Qt Metadata Recovery"
+METADATA_KEY = "qt_meta"
+MAX_IMAGE_BYTES = 1 << 31
+MAX_LOGGED_ERRORS = 20
+#: Instructions before a store that may load the value stored (dynamic initializers).
+STORE_WINDOW = 4
+
+Progress = Optional[Callable[[str], None]]
+Cancelled = Optional[Callable[[], bool]]
+
+_CODE_SECTIONS = (".text", "__text", ".plt", ".plt.got", ".plt.sec", "__stubs", "__stub_helper", ".init", ".fini",
+                  "CODE", ".got", ".got.plt", "__got", "__la_symbol_ptr", "__nl_symbol_ptr", ".idata", ".edata",
+                  ".pdata", ".xdata", ".eh_frame", ".eh_frame_hdr", ".gcc_except_table", ".dynsym", ".dynstr",
+                  ".rela.dyn", ".rela.plt", ".rel.dyn", ".rel.plt", ".gnu.hash", ".hash", ".symtab", ".strtab")
+
+
+# --------------------------------------------------------------------------- logging / UI
+
+
+def log(level: str, message: str) -> None:
+    writer = {"debug": bn.log_debug, "info": bn.log_info, "warn": bn.log_warn, "error": bn.log_error}[level]
+    writer(message, LOGGER_NAME)
+
+
+def ui_enabled() -> bool:
+    check = getattr(bn, "core_ui_enabled", None)
+    try:
+        return bool(check()) if callable(check) else False
+    except Exception:  # a UI probe must never break a command
+        return False
+
+
+def show_message(title: str, text: str, *, error: bool = False, warning: bool = False) -> None:
+    if error:
+        icon = bn.MessageBoxIcon.ErrorIcon
+    elif warning:
+        icon = bn.MessageBoxIcon.WarningIcon
+    else:
+        icon = bn.MessageBoxIcon.InformationIcon
+    bn.show_message_box(title, text, bn.MessageBoxButtonSet.OKButtonSet, icon)
+
+
+def show_report(bv, title: str, markdown: str, plaintext: str) -> None:
+    shower = getattr(bv, "show_markdown_report", None) if bv is not None else None
+    if callable(shower):
+        shower(title, markdown, plaintext)
+    else:
+        bn.show_markdown_report(title, markdown, plaintext)
+
+
+def _check_cancel(cancelled: Cancelled) -> None:
+    if cancelled is not None and cancelled():
+        raise AnalysisCancelled("cancelled")
+
+
+# --------------------------------------------------------------------------- view -> core inputs
+
+
+def view_arch(bv) -> Tuple[int, bool]:
+    """``(pointer size, big endian)`` of the view (8 / little endian when unknown)."""
+    size = getattr(bv, "address_size", None)
+    if size not in (4, 8):
+        size = getattr(getattr(bv, "arch", None), "address_size", None)
+    if size not in (4, 8):
+        size = 8
+    return int(size), getattr(bv, "endianness", None) == bn.Endianness.BigEndian
+
+
+def arch_name(bv) -> Optional[str]:
+    """``x86_64``, ``x86`` or ``aarch64`` for the getter decoder (``None`` for other architectures)."""
+    name = str(getattr(getattr(bv, "arch", None), "name", "") or "").lower()
+    if name in ("x86_64", "x86", "aarch64"):
+        return name
+    if name in ("arm64", "arm64e"):
+        return "aarch64"
+    return None
+
+
+def view_format(bv) -> str:
+    """The binary format of ``bv`` (the parent view's type when ``bv`` is the analysis view)."""
+    for view in (bv, getattr(bv, "parent_view", None)):
+        name = str(getattr(view, "view_type", "") or "")
+        if name and name.lower() != "raw":
+            return name
+    return str(getattr(bv, "view_type", "") or "")
+
+
+def is_windows(bv) -> bool:
+    platform = str(getattr(getattr(bv, "platform", None), "name", "") or "").lower()
+    return view_format(bv).lower() in ("pe", "coff") or platform.startswith("windows")
+
+
+def view_abi(bv, symbols: Optional[SymbolTable] = None) -> Abi:
+    """The C++ ABI of ``bv``: a Windows binary is MSVC unless its symbols use Itanium mangling (MinGW)."""
+    ptrsize, _big = view_arch(bv)
+    windows = is_windows(bv)
+    scheme = mangling_scheme(symbol.name for symbol in symbols) if symbols is not None else None
+    arch = arch_name(bv)
+    return Abi(ptrsize=ptrsize, msvc=windows and scheme != ITANIUM, thiscall=windows and ptrsize == 4 and arch == "x86",
+               long_size=4 if windows or ptrsize == 4 else 8, indirect_result_register=arch == "aarch64")
+
+
+def image_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES) -> MemoryImage:
+    """Read every segment of ``bv`` (the whole view when it has none) into a :class:`MemoryImage`."""
+    ptrsize, big_endian = view_arch(bv)
+    regions: List[Region] = []
+    total = 0
+    segments = list(getattr(bv, "segments", None) or [])
+    spans = [(s.start, s.end, bool(getattr(s, "readable", True)), bool(getattr(s, "writable", False)),
+              bool(getattr(s, "executable", False))) for s in segments]
+    if not spans:
+        spans = [(bv.start, bv.end, True, True, False)]
+    for start, end, readable, writable, executable in spans:
+        length = end - start
+        if length <= 0 or not readable:
+            continue
+        if total + length > max_bytes:
+            log("warn", f"view is larger than {max_bytes:#x} bytes; the segment at {start:#x} is not searched")
+            continue
+        data = bv.read(start, length) or b""
+        total += len(data)
+        regions.append(Region(start, bytes(data), "", readable, writable, executable))
+    return MemoryImage(regions, ptrsize=ptrsize, big_endian=big_endian)
+
+
+def scan_ranges(bv) -> Optional[List[Tuple[int, int]]]:
+    """The data sections to search for data arrays (``None``: no section information, search everything)."""
+    sections = dict(getattr(bv, "sections", None) or {})
+    if not sections:
+        return None
+    out = []
+    for name, section in sections.items():
+        semantics = getattr(section, "semantics", None)
+        if semantics in (bn.SectionSemantics.ReadOnlyCodeSectionSemantics,
+                         bn.SectionSemantics.ExternalSectionSemantics):
+            continue
+        if str(name) in _CODE_SECTIONS or str(name).lower() in ("extern", ".extern"):
+            continue
+        out.append((section.start, section.end))
+    return out or None
+
+
+_SYMBOL_KINDS = {
+    "ImportAddressSymbol": IMPORT_SLOT,
+    "ImportedFunctionSymbol": IMPORT_FUNCTION,
+    "ExternalSymbol": SYM_EXTERNAL,
+    "ImportedDataSymbol": SYM_EXTERNAL,
+    "DataSymbol": DATA,
+    "FunctionSymbol": FUNCTION,
+    "LibraryFunctionSymbol": FUNCTION,
+}
+
+
+def _all_symbols(bv) -> Iterator:
+    getter = getattr(bv, "get_symbols", None)
+    if callable(getter):
+        try:
+            yield from getter()
+            return
+        except Exception as exc:  # an API difference: fall back to the name dictionary
+            log("debug", f"get_symbols failed: {exc}")
+    for symbols in dict(getattr(bv, "symbols", None) or {}).values():
+        yield from (symbols if isinstance(symbols, list) else [symbols])
+
+
+def view_symbols(bv) -> Tuple[SymbolTable, List[int]]:
+    """The symbols that name meta objects, and the addresses of ``QMetaObject::activate``."""
+    wanted: List[Symbol] = []
+    activate: List[int] = []
+    for symbol in _all_symbols(bv):
+        kind = _SYMBOL_KINDS.get(getattr(getattr(symbol, "type", None), "name", ""), DATA)
+        names = {str(getattr(symbol, attr, "") or "") for attr in ("raw_name", "full_name", "name")}
+        address = getattr(symbol, "address", None)
+        if not isinstance(address, int):
+            continue
+        for name in names:
+            if not name:
+                continue
+            if "staticMetaObject" in name and meta_class_from_symbol(name) is not None:
+                wanted.append(Symbol(address, name, kind))
+            elif is_activate_symbol(name) and address not in activate:
+                activate.append(address)
+    return SymbolTable(wanted), activate
+
+
+@dataclass
+class ViewInputs:
+    image: MemoryImage
+    symbols: SymbolTable
+    scan_ranges: Optional[List[Tuple[int, int]]]
+    options: AnalysisOptions
+    arch: Optional[str]
+    activate: List[int] = field(default_factory=list)
+
+
+def view_inputs(bv, *, scan: bool = True, max_classes: int = 50_000) -> ViewInputs:
+    image = image_from_view(bv)
+    symbols, activate = view_symbols(bv)
+    options = AnalysisOptions(scan=scan, layouts=layouts_for_format(view_format(bv)), max_classes=max_classes,
+                              runtime_links=is_windows(bv))
+    return ViewInputs(image, symbols, scan_ranges(bv), options, arch_name(bv), activate)
+
+
+# --------------------------------------------------------------------------- IL evidence
+
+
+def _value(register_value) -> Optional[int]:
+    kind = getattr(getattr(register_value, "type", None), "name", "")
+    if kind in ("ConstantValue", "ConstantPointerValue", "ImportedAddressValue", "ExternalPointerValue"):
+        value = getattr(register_value, "value", None)
+        return value if isinstance(value, int) else None
+    return None
+
+
+def _blocks(func) -> int:
+    try:
+        return len(func.basic_blocks)
+    except Exception:  # an API without basic blocks: treat the function as small
+        return 1
+
+
+def activate_calls(bv, targets: Iterable[int], *, progress: Progress = None,
+                   cancelled: Cancelled = None) -> List[ActivateCall]:
+    """Every call of ``QMetaObject::activate`` whose meta object and signal index are constants."""
+    out: List[ActivateCall] = []
+    seen: Set[int] = set()
+    for target in targets:
+        for count, ref in enumerate(bv.get_code_refs(target)):
+            if not count % 512:
+                _check_cancel(cancelled)
+            func = getattr(ref, "function", None)
+            if func is None or ref.address in seen:
+                continue
+            seen.add(ref.address)
+            try:
+                meta = _value(func.get_parameter_at(ref.address, None, 1))
+                index = _value(func.get_parameter_at(ref.address, None, 2))
+            except Exception as exc:
+                log("debug", f"no parameters at {ref.address:#x}: {exc}")
+                continue
+            if meta is None or index is None:
+                continue
+            out.append(ActivateCall(func.start, ref.address, meta, index, _blocks(func)))
+    if progress is not None:
+        progress(f"Found {len(out)} QMetaObject::activate calls")
+    return out
+
+
+def _is_il(value) -> bool:
+    """An IL instruction (checked on the class, so a broken instruction's ``operation`` is not evaluated)."""
+    return hasattr(type(value), "operation")
+
+
+def _children(instr) -> Iterator:
+    try:
+        operands = list(getattr(instr, "detailed_operands", ()) or ())
+    except Exception:  # an instruction the core cannot describe has no usable operands
+        return
+    for _name, value, _kind in operands:
+        if isinstance(value, list):
+            yield from (item for item in value if _is_il(item))
+        elif _is_il(value):
+            yield value
+
+
+def _op(instr) -> str:
+    try:
+        return instr.operation.name
+    except Exception:  # an expression the core refuses to describe
+        return ""
+
+
+def _strip_casts(instr):
+    while _op(instr) in ("HLIL_ZX", "HLIL_SX", "HLIL_LOW_PART"):
+        instr = instr.src
+    return instr
+
+
+def _is_var(instr, names) -> bool:
+    """``instr`` (casts aside) reads one of the variables ``names``."""
+    instr = _strip_casts(instr)
+    return bool(names) and _op(instr) == "HLIL_VAR" and getattr(instr, "var", None) in names
+
+
+def _copies(root, var) -> List:
+    """``var`` and the variables HLIL copies it into (``x = var``, ``int32_t y = x``), at most 16."""
+    names = [var] if var is not None else []
+    if not names:
+        return names
+    assignments = []
+    stack = [root]
+    seen = 0
+    while stack and seen < 100_000:
+        instr = stack.pop()
+        seen += 1
+        op = _op(instr)
+        if op == "HLIL_VAR_INIT":
+            assignments.append((getattr(instr, "dest", None), getattr(instr, "src", None)))
+        elif op == "HLIL_ASSIGN" and _op(getattr(instr, "dest", None)) == "HLIL_VAR":
+            assignments.append((instr.dest.var, getattr(instr, "src", None)))
+        stack.extend(_children(instr))
+    changed = True
+    while changed and len(names) < 16:
+        changed = False
+        for dest, src in assignments:
+            if dest is not None and dest not in names and src is not None and _is_var(src, names):
+                names.append(dest)
+                changed = True
+    return names
+
+
+def _constant(instr) -> Optional[int]:
+    instr = _strip_casts(instr)
+    if _op(instr) in ("HLIL_CONST", "HLIL_CONST_PTR"):
+        value = getattr(instr, "constant", None)
+        return value if isinstance(value, int) else None
+    return None
+
+
+def _compare(cond, names) -> Optional[Tuple[int, bool]]:
+    """``(k, equal)`` when ``cond`` is ``var == k`` (``equal``) or ``var != k`` for a variable in ``names``."""
+    op = _op(cond)
+    if op not in ("HLIL_CMP_E", "HLIL_CMP_NE"):
+        return None
+    for a, b in ((cond.left, cond.right), (cond.right, cond.left)):
+        if _is_var(a, names):
+            k = _constant(b)
+            if k is not None:
+                return k, op == "HLIL_CMP_E"
+    return None
+
+
+def _call_params(call) -> List:
+    try:
+        return list(getattr(call, "params", None) or [])
+    except Exception:  # a call the core cannot describe
+        return []
+
+
+def _constant_arguments(call) -> bool:
+    """The call passes only constants (``operator new(0x18)``): not a method call, which passes ``this``."""
+    params = _call_params(call)
+    return bool(params) and all(_constant(param) is not None for param in params)
+
+
+def _callees(body, is_internal: Callable[[int], bool]) -> Tuple[int, ...]:
+    out: List[int] = []
+    stack = [body]
+    while stack:
+        instr = stack.pop()
+        if _op(instr) in ("HLIL_CALL", "HLIL_TAILCALL"):
+            dest = getattr(instr, "dest", None)
+            if _op(dest) == "HLIL_CONST_PTR" and isinstance(dest.constant, int) and is_internal(dest.constant) and \
+                    dest.constant not in out and not _constant_arguments(instr):
+                out.append(dest.constant)
+        stack.extend(reversed(list(_children(instr))))
+    return tuple(out)
+
+
+def dispatch_cases(func, is_internal: Callable[[int], bool]) -> List[DispatchCase]:
+    """The switch cases of a ``qt_static_metacall`` (from its High Level IL).
+
+    ``_c`` and ``_id`` are the second and third parameters (or variables
+    HLIL copied them into); a case is a ``switch (_id)`` case or an
+    ``if (_id == k)`` branch, and its call is the value ``_c`` was compared
+    with on the way there (``None`` when unknown).
+    """
+    hlil = getattr(func, "hlil", None)
+    root = getattr(hlil, "root", None) if hlil is not None else None
+    if root is None:
+        return []
+    params = list(getattr(func, "parameter_vars", None) or [])
+    c_var = _copies(root, params[1] if len(params) > 1 else None)
+    id_var = _copies(root, params[2] if len(params) > 2 else None)
+    cases: List[DispatchCase] = []
+    stack: List[Tuple[object, Optional[int], int]] = [(root, None, 0)]
+    while stack:
+        instr, call, depth = stack.pop()
+        if depth > 256:
+            continue
+        op = _op(instr)
+        work: List[Tuple[object, Optional[int]]] = []
+        on_c = _compare(instr.condition, c_var) if op == "HLIL_IF" else None
+        on_id = _compare(instr.condition, id_var) if op == "HLIL_IF" and on_c is None else None
+        if on_c is not None:
+            k, equal = on_c
+            work = [(instr.true, k if equal else None), (instr.false, None if equal else k)]
+        elif on_id is not None:
+            k, equal = on_id
+            taken, other = (instr.true, instr.false) if equal else (instr.false, instr.true)
+            cases.append(DispatchCase(call, k, _callees(taken, is_internal)))
+            work = [(other, call)]
+        elif op == "HLIL_SWITCH" and _is_var(instr.condition, c_var):
+            work = [(case.body, _constant(value)) for case in instr.cases for value in case.values]
+        elif op == "HLIL_SWITCH" and _is_var(instr.condition, id_var):
+            for case in instr.cases:
+                callees = _callees(case.body, is_internal)
+                cases.extend(DispatchCase(call, k, callees) for k in map(_constant, case.values) if k is not None)
+        else:
+            work = [(child, call) for child in _children(instr)]
+        stack.extend((item, value, depth + 1) for item, value in reversed(work))
+    return cases
+
+
+#: HLIL instructions visited per function when looking for the calls SIGNAL()/SLOT() strings go to.
+MAX_HLIL_NODES = 200_000
+
+
+def _string_arguments(func, wanted: Set[int], references: int) -> List[Tuple[int, int, int]]:
+    """``(call address, parameter index, string address)`` of every string in ``wanted`` that a call in the HLIL
+    of ``func`` takes as an argument (empty when the function has no IL).
+
+    The walk visits the statements in order and stops once it has found as
+    many string arguments as the function has string ``references``.
+    """
+    try:
+        hlil = func.hlil
+        root = hlil.root if hlil is not None else None
+    except Exception:  # no IL for this function (analysis skipped it, or the core refused)
+        return []
+    out: List[Tuple[int, int, int]] = []
+    stack = [root] if root is not None else []
+    seen = 0
+    while stack and seen < MAX_HLIL_NODES and len(out) < references:
+        instr = stack.pop()
+        seen += 1
+        if _op(instr) in ("HLIL_CALL", "HLIL_TAILCALL"):
+            site = getattr(instr, "address", None)
+            for position, param in enumerate(_call_params(instr)):
+                value = _constant(param)
+                if value in wanted and isinstance(site, int):
+                    out.append((site, position, value))
+        stack.extend(reversed(list(_children(instr))))
+    return out
+
+
+def _nearest_reference(found: Sequence[Tuple[int, int]], taken: Set[int], target: int, call: int) -> Optional[int]:
+    """The index in ``found`` (``(site, string)`` in site order) of the free reference to ``target`` closest
+    before ``call``, else the first one after it."""
+    best = None
+    for index, (site, address) in enumerate(found):
+        if index in taken or address != target:
+            continue
+        if site <= call or best is None:
+            best = index
+        if site > call:
+            break
+    if best is not None:
+        taken.add(best)
+    return best
+
+
+def string_uses(bv, image: MemoryImage, ranges: Optional[Sequence[Tuple[int, int]]] = None, *,
+                cancelled: Cancelled = None) -> Tuple[List[SignalSlotString], List[StringUse]]:
+    """The SIGNAL()/SLOT() strings of the view and the instructions that reference them.
+
+    A string the HLIL passes to a call carries that call and its argument
+    position, so the core pairs the strings of one ``connect`` exactly
+    whatever order the compiler loaded them in; the other references are
+    paired by position.
+    """
+    strings = find_signal_slot_strings(image, ranges, should_cancel=cancelled)
+    by_address = {string.address: string for string in strings}
+    refs: Dict[int, List[Tuple[int, int]]] = {}
+    functions: Dict[int, object] = {}
+    for string in strings:
+        _check_cancel(cancelled)
+        for ref in bv.get_code_refs(string.address):
+            func = getattr(ref, "function", None)
+            if func is not None:
+                refs.setdefault(func.start, []).append((ref.address, string.address))
+                functions[func.start] = func
+    uses: List[StringUse] = []
+    for start, found in refs.items():
+        _check_cancel(cancelled)
+        found.sort()
+        taken: Set[int] = set()
+        # only a function with a SIGNAL() string and another string can hold a connection worth the IL walk
+        pairable = len(found) > 1 and any(by_address[a].code == "2" for _s, a in found)
+        arguments = _string_arguments(functions[start], {a for _s, a in found}, len(found)) if pairable else []
+        for call, position, target in sorted(arguments):
+            index = _nearest_reference(found, taken, target, call)
+            site = found[index][0] if index is not None else call
+            uses.append(StringUse(start, site, by_address[target], call, position))
+        uses.extend(StringUse(start, site, by_address[target]) for index, (site, target) in enumerate(found)
+                    if index not in taken)
+    return strings, uses
+
+
+def address_uses(bv, targets: Iterable[int], *, cancelled: Cancelled = None) -> List[AddressUse]:
+    """Instructions that take the address of a function in ``targets`` (calls to it are left out)."""
+    out: List[AddressUse] = []
+    for target in targets:
+        _check_cancel(cancelled)
+        for ref in bv.get_code_refs(target):
+            func = getattr(ref, "function", None)
+            if func is None:
+                continue
+            try:
+                callees = bv.get_callees(ref.address, func)
+            except Exception:  # treat an unknown instruction as a call (no evidence)
+                callees = [target]
+            if target in (callees or ()):
+                continue
+            out.append(AddressUse(func.start, ref.address, target))
+    return out
+
+
+def _previous_instructions(bv, func, address: int, count: int) -> List[int]:
+    block = func.get_basic_block_at(address)
+    if block is None:
+        return [address]
+    addrs = []
+    pos = block.start
+    while pos < address:
+        addrs.append(pos)
+        length = bv.get_instruction_length(pos)
+        if not length:
+            break
+        pos += length
+    return addrs[-count:] + [address]
+
+
+def resolve_runtime_links(bv, md: QtMetadata, resolver: Resolver, *, cancelled: Cancelled = None) -> QtMetadata:
+    """Resolve superclass links written at run time from the code that stores them.
+
+    Qt 5 on Windows (and Qt 5 gadgets elsewhere) fill the superclass pointer
+    of a meta object in a dynamic initializer: ``mov rax, [import slot];
+    mov [Class::staticMetaObject], rax``.  The value loaded near a store to
+    the record is resolved like any other link.
+    """
+    updated = []
+    changed = False
+    for cls in md.classes:
+        ref = cls.superclass
+        if cls.layout is not Layout.QT5 or cls.record.superdata or ref.kind not in (RUNTIME, NONE):
+            updated.append(cls)
+            continue
+        _check_cancel(cancelled)
+        found = None
+        for source in bv.get_code_refs(cls.address):
+            func = getattr(source, "function", None)
+            if func is None:
+                continue
+            try:
+                llil = func.get_low_level_il_at(source.address)
+                if llil is not None and _op(llil) not in ("LLIL_STORE", ""):
+                    continue
+                for addr in _previous_instructions(bv, func, source.address, STORE_WINDOW):
+                    for const in func.get_constants_referenced_by(addr):
+                        value = getattr(const, "value", None)
+                        if not isinstance(value, int) or value == cls.address:
+                            continue
+                        candidate = resolver.pointer(value, "dynamic initializer")
+                        if candidate.kind in (INTERNAL, EXTERNAL):
+                            found = candidate
+            except Exception as exc:
+                log("debug", f"{cls.name}: could not read the code at {source.address:#x}: {exc}")
+            if found is not None:
+                break
+        if found is not None:
+            updated.append(dataclasses.replace(cls, superclass=found))
+            changed = True
+        else:
+            updated.append(cls)
+    return dataclasses.replace(md, classes=tuple(updated)) if changed else md
+
+
+# --------------------------------------------------------------------------- core results -> BN
+
+
+@dataclass(frozen=True)
+class ApplyOptions:
+    label_tables: bool = True
+    type_tables: bool = True
+    comment_classes: bool = True
+    name_metacall: bool = True
+    name_methods: bool = True
+    type_methods: bool = True
+    connect_refs: bool = True
+
+
+@dataclass
+class ApplySummary:
+    symbols: int = 0
+    names_kept: int = 0
+    data_vars: int = 0
+    data_vars_kept: int = 0
+    types_defined: int = 0
+    functions_created: int = 0
+    functions_named: int = 0
+    functions_typed: int = 0
+    comments: int = 0
+    code_refs: int = 0
+    errors: int = 0
+    cancelled: bool = False
+    reverted: bool = False
+
+    def rows(self) -> List[Tuple[str, str]]:
+        rows = [("Symbols named", self.symbols), ("Existing names kept", self.names_kept),
+                ("Data variables typed", self.data_vars), ("Data variables left as typed", self.data_vars_kept),
+                ("Types defined", self.types_defined), ("Functions created", self.functions_created),
+                ("Functions named", self.functions_named), ("Function types set", self.functions_typed),
+                ("Comments", self.comments), ("Cross-references added", self.code_refs),
+                (f"Errors (see the log; the first {MAX_LOGGED_ERRORS} are listed)", self.errors)]
+        return [(label, str(value)) for label, value in rows]
+
+
+class _UndoState:
+    reverted = False
+
+
+@contextmanager
+def _undo_group(bv) -> Iterator[_UndoState]:
+    """One undo step; an exception inside reverts every change made in it (where the API allows)."""
+    state = _UndoState()
+    transaction = getattr(bv, "undoable_transaction", None)
+    if callable(transaction):
+        try:
+            with transaction():
+                yield state
+        except Exception:
+            state.reverted = True
+            raise
+        return
+    begin = getattr(bv, "begin_undo_actions", None)
+    token = begin() if callable(begin) else None
+    try:
+        yield state
+    except Exception:
+        revert = getattr(bv, "revert_undo_actions", None)
+        if callable(revert):
+            revert(token)
+            state.reverted = True
+        else:
+            _commit(bv, token)
+        raise
+    _commit(bv, token)
+
+
+def _commit(bv, token) -> None:
+    commit = getattr(bv, "commit_undo_actions", None)
+    if callable(commit):
+        commit(token)
+
+
+def _error(summary: ApplySummary, text: str) -> None:
+    summary.errors += 1
+    if summary.errors <= MAX_LOGGED_ERRORS:
+        log("warn", text)
+    elif summary.errors == MAX_LOGGED_ERRORS + 1:
+        log("warn", f"more errors follow; only the first {MAX_LOGGED_ERRORS} are logged")
+
+
+def is_default_name(name: str) -> bool:
+    """A name analysis generated (``sub_401000``, ``data_4010``, ``j_sub_...``)."""
+    for prefix in ("sub_", "j_sub_", "data_", "fcn_", "func_", "nullsub_", "unknown_"):
+        if name.startswith(prefix) and all(c in "0123456789abcdefABCDEF_" for c in name[len(prefix):]):
+            return True
+    return False
+
+
+def _name(bv, addr: int, name: str, symbol_type, summary: ApplySummary) -> bool:
+    """Name ``addr`` unless a name that is not an analysis default is there; True when named."""
+    current = bv.get_symbol_at(addr)
+    if current is not None:
+        if current.name == name:
+            return False
+        if not (getattr(current, "auto", False) and is_default_name(current.name)):
+            summary.names_kept += 1
+            return False
+    bv.define_user_symbol(bn.Symbol(symbol_type, addr, name))
+    return True
+
+
+def _name_data(bv, addr: int, name: str, summary: ApplySummary) -> None:
+    if _name(bv, addr, name, bn.SymbolType.DataSymbol, summary):
+        summary.symbols += 1
+
+
+def _set_comment(bv, addr: int, lines: Sequence[str], summary: ApplySummary, func=None) -> None:
+    target = func if func is not None else bv
+    existing = target.get_comment_at(addr) or ""
+    merged = merge_comment(existing, lines)
+    if merged != existing:
+        target.set_comment_at(addr, merged)
+        summary.comments += 1
+
+
+class _Types:
+    """Type objects for data variables, parsed once per run."""
+
+    def __init__(self, bv) -> None:
+        self.bv = bv
+        self.cache: Dict[str, object] = {}
+
+    def get(self, text: str):
+        if text not in self.cache:
+            try:
+                self.cache[text], _name = self.bv.parse_type_string(text)
+            except Exception:
+                self.cache[text] = None
+        return self.cache[text]
+
+    def array(self, text: str, count: int):
+        base = self.get(text)
+        if base is None:
+            return None
+        if count == 1:
+            return base
+        try:
+            return bn.Type.array(base, count)
+        except Exception:
+            return None
+
+
+def define_qt_types(bv, md: QtMetadata, summary: ApplySummary) -> str:
+    """Define the moc structures for the layout of ``md``; returns the meta-object type name used."""
+    if not md.classes:
+        return ""
+    cls = md.classes[0]
+    name = "QMetaObject"
+    existing = bv.get_type_by_name(name)
+    ours = _stored(bv).get("types_defined") or []
+    if existing is not None and name not in ours:
+        name = "QtMetaObject"
+    source = type_source(cls.layout, md.ptrsize, meta_object=name, qt_major=cls.qt_major)
+    parsed = bv.parse_types_from_string(source)
+    for type_name, type_obj in dict(getattr(parsed, "types", None) or {}).items():
+        try:
+            bv.define_user_type(type_name, type_obj)
+            summary.types_defined += 1
+        except Exception as exc:
+            _error(summary, f"could not define the type {type_name}: {exc}")
+    return name
+
+
+def _define_var(bv, addr: int, type_obj, summary: ApplySummary) -> None:
+    if type_obj is None:
+        return
+    try:
+        existing = bv.get_data_var_at(addr)
+        if existing is not None and not getattr(existing, "auto_discovered", True) and \
+                str(existing.type) != str(type_obj):
+            summary.data_vars_kept += 1
+            return
+        bv.define_user_data_var(addr, type_obj)
+        summary.data_vars += 1
+    except Exception as exc:
+        _error(summary, f"could not type the data at {addr:#x}: {exc}")
+
+
+def _label_class(bv, cls: QtClass, meta_type: str, types: _Types, options: ApplyOptions,
+                 summary: ApplySummary) -> None:
+    record = cls.record
+    strings = cls.strings
+    moc = cls.moc
+    ident = cls.identifier
+    if options.label_tables:
+        _name_data(bv, record.address, f"{cls.name}::staticMetaObject", summary)
+        _name_data(bv, record.stringdata, f"qt_meta_stringdata_{ident}", summary)
+        _name_data(bv, record.data, f"qt_meta_data_{ident}", summary)
+    if options.type_tables:
+        _define_var(bv, record.address, types.get(f"struct {meta_type}"), summary)
+        header = "QByteArrayData" if strings.kind == QT5 else "QtMocString"
+        _define_var(bv, strings.address, types.array(f"struct {header}", len(strings)), summary)
+        size = strings.chars_end - strings.chars_start
+        if size > 0:
+            _define_var(bv, strings.chars_start, types.array("char", size), summary)
+        for span in data_spans(moc):
+            text = "uint32_t" if span.type_name == "uint32_t" else f"struct {span.type_name}"
+            _define_var(bv, record.data + 4 * span.index, types.array(text, span.count), summary)
+    if options.comment_classes:
+        _set_comment(bv, record.address, class_comment(cls), summary)
+
+
+def _function_at(bv, addr: int, summary: ApplySummary, create: bool):
+    func = bv.get_function_at(addr)
+    if func is None and create and getattr(bv, "platform", None) is not None:
+        func = bv.create_user_function(addr)
+        if func is not None:
+            summary.functions_created += 1
+    return func
+
+
+def _set_type(bv, func, prototype: str, summary: ApplySummary) -> None:
+    try:
+        type_obj, _name = bv.parse_type_string(prototype)
+        func.set_user_type(type_obj)
+        summary.functions_typed += 1
+    except Exception as exc:
+        _error(summary, f"could not set the type of {func.start:#x} to {prototype!r}: {exc}")
+
+
+def _name_function(bv, addr: int, name: str, summary: ApplySummary) -> bool:
+    named = _name(bv, addr, name, bn.SymbolType.FunctionSymbol, summary)
+    if named:
+        summary.functions_named += 1
+    return named
+
+
+def _store_summary(bv, md: QtMetadata, meta_type: str, merge: bool) -> None:
+    """Store the summary of ``md`` in the view's metadata (``merge``: added to what an earlier run stored)."""
+    stored = metadata_summary(md)
+    stored["types_defined"] = [meta_type] if meta_type and md.classes else []
+    old = _stored(bv) if merge else {}
+    if old:
+        objects = {int(a): str(n) for a, n in (old.get("meta_objects") or []) if isinstance(a, int)}
+        objects.update({int(a): str(n) for a, n in stored["meta_objects"]})
+        stored["meta_objects"] = [[a, n] for a, n in sorted(objects.items())]
+        stored["classes"] = len(objects)
+        for key in ("revisions", "layouts", "externals", "types_defined"):
+            stored[key] = sorted(set(old.get(key) or []) | set(stored[key]))
+    bv.store_metadata(METADATA_KEY, stored)
+
+
+def apply_metadata(bv, md: QtMetadata, options: ApplyOptions, *, progress: Progress = None,
+                   cancelled: Cancelled = None, merge_stored: bool = False) -> ApplySummary:
+    """Label and type every meta object, its tables and its ``qt_static_metacall`` in one undo step.
+
+    The view's ``qt_meta`` metadata gets a summary of ``md`` (with
+    ``merge_stored``, added to the summary an earlier run stored).
+    """
+    summary = ApplySummary()
+    try:
+        with _undo_group(bv) as state:
+            try:
+                meta_type = define_qt_types(bv, md, summary) if options.type_tables else "QMetaObject"
+                types = _Types(bv)
+                for index, cls in enumerate(md.classes):
+                    if not index % 64:
+                        _check_cancel(cancelled)
+                        if progress is not None and index:
+                            progress(f"Labelling meta objects ({index}/{len(md.classes)})")
+                    try:
+                        _label_class(bv, cls, meta_type, types, options, summary)
+                        if options.name_metacall and cls.static_metacall:
+                            func = _function_at(bv, cls.static_metacall, summary, True)
+                            _name_function(bv, cls.static_metacall, f"{cls.name}::qt_static_metacall", summary)
+                            if func is not None and options.type_methods:
+                                _set_type(bv, func, static_metacall_prototype(), summary)
+                    except AnalysisCancelled:
+                        raise
+                    except Exception as exc:
+                        _error(summary, f"could not apply {cls.name} at {cls.address:#x}: {exc}")
+            except AnalysisCancelled:
+                summary.cancelled = True
+                raise
+    except AnalysisCancelled:
+        summary.reverted = state.reverted
+        return summary
+    try:
+        _store_summary(bv, md, meta_type if options.type_tables else "", merge_stored)
+    except Exception as exc:
+        log("debug", f"could not store metadata: {exc}")
+    return summary
+
+
+def _stored(bv) -> Dict:
+    try:
+        value = bv.query_metadata(METADATA_KEY)
+    except Exception:  # not recovered yet
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def apply_bindings(bv, md: QtMetadata, bindings: Dict[int, Binding], options: ApplyOptions,
+                   summary: ApplySummary, *, cancelled: Cancelled = None, abi: Optional[Abi] = None) -> None:
+    """Name (and, where unambiguous, type) every function a binding identifies (``abi``: see :func:`view_abi`)."""
+    abi = abi if abi is not None else view_abi(bv)
+    enums = enum_type_map(md.classes)
+    classes = md.by_name
+    with _undo_group(bv):
+        for index, (addr, binding) in enumerate(sorted(bindings.items())):
+            if not index % 256:
+                _check_cancel(cancelled)
+            segment = bv.get_segment_at(addr)
+            if segment is None or not getattr(segment, "executable", False):
+                continue
+            try:
+                func = _function_at(bv, addr, summary, True)
+                if options.name_methods:
+                    _name_function(bv, addr, binding.name, summary)
+                if func is not None:
+                    _set_comment(bv, addr, [binding.describe()], summary, func)
+                cls = classes.get(binding.class_name)
+                if options.type_methods and func is not None and binding.method is not None and cls is not None:
+                    prototype = method_prototype(cls, binding.method, abi, enums)
+                    if prototype is not None:
+                        _set_type(bv, func, prototype, summary)
+            except AnalysisCancelled:
+                raise
+            except Exception as exc:
+                _error(summary, f"could not apply {binding.name} at {addr:#x}: {exc}")
+
+
+def apply_connections(bv, edges: Sequence[ConnectEdge], notes: Sequence[EmitNote],
+                      functions: Dict[Tuple[str, int], int], signal_sites: Dict[int, int],
+                      summary: ApplySummary, *, string_only: Sequence[StringUse] = ()) -> None:
+    """Comment connect sites and emits, and add cross-references for the connections.
+
+    ``functions`` maps ``(class name, method index)`` to the method's
+    function; ``signal_sites`` maps a signal function to its activate call.
+    A connection with a known signal function and slot function gets a
+    reference from the signal's activate call to the slot (so the slot's
+    callers show the signals that reach it), and the connect site gets
+    references to both functions.
+    """
+    with _undo_group(bv):
+        for edge in edges:
+            func = bv.get_function_at(edge.function)
+            if func is None:
+                continue
+            try:
+                _set_comment(bv, edge.site, [edge.describe()], summary, func)
+                for ref in edge.signals + edge.slots:
+                    target = functions.get((ref.class_name, ref.index))
+                    if target is not None and len(edge.signals) <= 4 and len(edge.slots) <= 4:
+                        func.add_user_code_ref(edge.site, target)
+                        summary.code_refs += 1
+                signal, slot = edge.signal, edge.slot
+                if signal is not None and slot is not None:
+                    sender = functions.get((signal.class_name, signal.index))
+                    receiver = functions.get((slot.class_name, slot.index))
+                    if sender is not None and receiver is not None:
+                        sender_func = bv.get_function_at(sender)
+                        if sender_func is not None:
+                            sender_func.add_user_code_ref(signal_sites.get(sender, sender), receiver)
+                            summary.code_refs += 1
+            except Exception as exc:
+                _error(summary, f"could not annotate the connection at {edge.site:#x}: {exc}")
+        for use in string_only:
+            func = bv.get_function_at(use.function)
+            if func is not None:
+                _set_comment(bv, use.site, [f"uses {use.string.text}"], summary, func)
+        for note in notes:
+            func = bv.get_function_at(note.function)
+            if func is not None:
+                _set_comment(bv, note.site, [note.text], summary, func)
+
+
+def remove_comments(bv, *, progress: Progress = None, cancelled: Cancelled = None) -> int:
+    """Remove every ``[qt-meta]`` comment line (view and function comments) in one undo step."""
+    count = 0
+    with _undo_group(bv):
+        for addr, text in dict(getattr(bv, "address_comments", None) or {}).items():
+            if COMMENT_PREFIX in (text or ""):
+                stripped = strip_comment(text)
+                if stripped != text:
+                    bv.set_comment_at(addr, stripped)
+                    count += 1
+        functions = list(getattr(bv, "functions", None) or [])
+        for index, func in enumerate(functions):
+            if not index % 2048:
+                _check_cancel(cancelled)
+                if progress is not None and index:
+                    progress(f"Removing comments ({index}/{len(functions)} functions)")
+            for addr, text in dict(getattr(func, "comments", None) or {}).items():
+                if COMMENT_PREFIX in (text or ""):
+                    stripped = strip_comment(text)
+                    if stripped != text:
+                        func.set_comment_at(addr, stripped)
+                        count += 1
+    return count
+
+
+def is_internal_function(bv) -> Callable[[int], bool]:
+    """A predicate: ``addr`` is code of the binary (not an import, extern or PLT stub)."""
+    external = (bn.SymbolType.ImportedFunctionSymbol, bn.SymbolType.ImportAddressSymbol,
+                bn.SymbolType.ExternalSymbol, bn.SymbolType.ImportedDataSymbol)
+    cache: Dict[int, bool] = {}
+
+    def check(addr: int) -> bool:
+        if addr not in cache:
+            symbol = bv.get_symbol_at(addr)
+            segment = bv.get_segment_at(addr)
+            func = bv.get_function_at(addr)
+            cache[addr] = segment is not None and bool(getattr(segment, "executable", False)) and \
+                (symbol is None or symbol.type not in external) and \
+                not (func is not None and getattr(func, "is_thunk", False))
+        return cache[addr]
+
+    return check
+
+
+def method_functions(bindings: Dict[int, Binding], md: Optional[QtMetadata] = None) -> Dict[Tuple[str, int], int]:
+    """``{(class name, method index): function}`` from the bindings of methods.
+
+    With ``md``, the clones of a method (the entries moc writes for calls that
+    leave out default arguments) map to the method's function too.
+    """
+    out: Dict[Tuple[str, int], int] = {}
+    classes = md.by_name if md is not None else {}
+    for addr, binding in sorted(bindings.items()):
+        method = binding.method
+        if method is None or method.kind == "constructor":
+            continue
+        out.setdefault((binding.class_name, method.index), addr)
+        cls = classes.get(binding.class_name)
+        if cls is None or method.cloned:
+            continue
+        for clone in cls.moc.methods[method.index + 1:]:
+            if not clone.cloned or clone.name != method.name:
+                break
+            out.setdefault((binding.class_name, clone.index), addr)
+    return out
+
+
+def method_refs(md: QtMetadata, functions: Dict[Tuple[str, int], int]) -> Dict[int, MethodRef]:
+    """``{function: MethodRef}`` for the method functions."""
+    out: Dict[int, MethodRef] = {}
+    classes = md.by_name
+    for (name, index), addr in functions.items():
+        cls = classes.get(name)
+        method = cls.moc.method(index) if cls is not None else None
+        if method is not None:
+            out[addr] = MethodRef(name, index, method.kind, method.signature)
+    return out
