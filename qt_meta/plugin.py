@@ -615,11 +615,8 @@ def _on_initial_analysis(bv) -> None:
     try:
         if not Options.from_settings(bv).auto_run:
             return
-        try:
-            bv.query_metadata(adapter.METADATA_KEY)
-            return  # recovered before (a saved database)
-        except Exception:  # no stored metadata: not recovered yet
-            pass
+        if adapter.view_state_found(bv):
+            return  # recovered before (a saved database, possibly from the first release)
         _launch(bv, RecoverTask(bv, "all", quiet=True))
     except Exception as exc:  # an event callback must never raise into the core
         adapter.log("error", f"automatic run failed: {exc}")

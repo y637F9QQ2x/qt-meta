@@ -1,8 +1,10 @@
-"""The full analysis on real moc output: Qt 5.15, 6.2, 6.5, 6.8, 6.9 and 6.12 for ELF and PE targets.
+"""The full analysis of the fixture program as the moc of Qt 5.15 to 6.12 describes it, for ELF and PE targets.
 
-Each fixture is the fixture program (tests/fixtures) compiled for one target
-and reduced to its mapped data; its unstripped symbols are the ground truth.
-The analysis gets only the imported symbols a stripped binary keeps.
+Each fixture is the fixture program (tests/fixtures) as one moc output
+revision describes it, laid out for one target by tests/synthfixtures.py; the
+names of what the generator placed are the ground truth.  The analysis gets
+only the imported symbols a stripped binary keeps.  With ``QT_META_FIXTURES``
+set, fixtures built locally from real moc output run through the same tests.
 """
 
 from __future__ import annotations

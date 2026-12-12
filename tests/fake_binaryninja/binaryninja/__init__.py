@@ -525,9 +525,11 @@ def auto_symbol(sym_type: SymbolType, addr: int, name: str, raw_name: Optional[s
 
 class Segment:
     def __init__(self, start: int, length: int,
-                 flags: int = SegmentFlag.SegmentReadable | SegmentFlag.SegmentExecutable) -> None:
+                 flags: int = SegmentFlag.SegmentReadable | SegmentFlag.SegmentExecutable,
+                 data_length: Optional[int] = None) -> None:
         self._start = start
         self._length = length
+        self._data_length = length if data_length is None else data_length
         self.flags = int(flags)
 
     @property
@@ -541,6 +543,11 @@ class Segment:
     @property
     def length(self) -> int:
         return self._length
+
+    @property
+    def data_length(self) -> int:
+        """The bytes of the segment backed by the file (the rest is zero-filled)."""
+        return self._data_length
 
     @property
     def executable(self) -> bool:

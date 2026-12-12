@@ -60,7 +60,7 @@ def _check_tiling(spans, length):
 
 
 @pytest.mark.parametrize("name", FIXTURES)
-def test_spans_tile_real_data_arrays(name):
+def test_spans_tile_fixture_data_arrays(name):
     fx = load(name)
     md = analyze_image(fx.image(), symbols=fx.symbols(), options=AnalysisOptions(layouts=fx.layouts), arch=fx.arch)
     for cls in md.classes:

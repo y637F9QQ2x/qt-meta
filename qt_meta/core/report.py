@@ -126,6 +126,15 @@ def _property_line(cls: QtClass, prop: Property, accessors: Mapping[Tuple[str, s
     return " ".join(parts) + ")"
 
 
+def _by_class(bindings: Iterable[Binding], *, properties: bool) -> Dict[str, List[Binding]]:
+    """The bindings by class name (with ``properties``, only the property accessors), in their order."""
+    out: Dict[str, List[Binding]] = {}
+    for binding in bindings:
+        if not properties or binding.prop is not None:
+            out.setdefault(binding.class_name, []).append(binding)
+    return out
+
+
 def _accessors(bindings: Iterable[Binding], cls: QtClass) -> Dict[Tuple[str, str], str]:
     out: Dict[Tuple[str, str], str] = {}
     for binding in bindings:
@@ -199,7 +208,7 @@ def class_declaration(cls: QtClass, bindings: Iterable[Binding] = ()) -> str:
 
 def declarations_text(md: QtMetadata, bindings: Iterable[Binding] = ()) -> str:
     """The declarations of every class, base classes before derived ones."""
-    found = list(bindings)
+    accessors = _by_class(bindings, properties=True)
     ordered: List[QtClass] = []
     seen = set()
     by_address = md.by_address
@@ -214,7 +223,7 @@ def declarations_text(md: QtMetadata, bindings: Iterable[Binding] = ()) -> str:
     header = ("// Qt classes recovered from moc metadata. Accessor names in Q_PROPERTY follow the Qt\n"
               "// naming convention unless the code revealed them; '= {}' marks a parameter with a\n"
               "// default value (the value itself is not in the metadata).\n")
-    return header + "\n\n".join(class_declaration(cls, found) for cls in ordered) + "\n"
+    return header + "\n\n".join(class_declaration(cls, accessors.get(cls.name, ())) for cls in ordered) + "\n"
 
 
 def class_comment(cls: QtClass) -> List[str]:
@@ -239,6 +248,7 @@ def _hierarchy(md: QtMetadata) -> List[str]:
 
     def walk(cls: QtClass, depth: int) -> None:
         if depth > 64:
+            lines.append("  " * depth + "- ... (deeper subclasses omitted)")
             return
         lines.append("  " * depth + f"- {cls.name}" + ("" if cls.kind == "object" else f" ({cls.kind})"))
         for child in md.children(cls):
@@ -281,6 +291,8 @@ def _summary_rows(md: QtMetadata) -> List[Tuple[str, str]]:
 def metadata_markdown(md: QtMetadata, title: str, *, applied: Sequence[Tuple[str, str]] = (),
                       bindings: Iterable[Binding] = (), edges: Sequence[ConnectEdge] = ()) -> str:
     found = list(bindings)
+    accessors = _by_class(found, properties=True)
+    named = _by_class(found, properties=False)
     out = [f"# {title}", ""]
     if not md.classes:
         out.append("No Qt meta objects were found: the binary has no moc-generated metadata that the search "
@@ -308,10 +320,10 @@ def metadata_markdown(md: QtMetadata, title: str, *, applied: Sequence[Tuple[str
         out.append(f"| Superclass | {_cell(cls.superclass.describe())} |")
         if cls.related:
             out.append(f"| Related meta objects | {_cell(', '.join(r.describe() for r in cls.related))} |")
-        functions = sorted((b for b in found if b.class_name == cls.name), key=lambda b: b.address)
+        functions = sorted(named.get(cls.name, ()), key=lambda b: b.address)
         if functions:
             out.append(f"| Named functions | {len(functions)} |")
-        out += ["", "```cpp", class_declaration(cls, found), "```", ""]
+        out += ["", "```cpp", class_declaration(cls, accessors.get(cls.name, ())), "```", ""]
         if functions:
             out += ["| Function | Address | Evidence |", "|---|---|---|"]
             out += [f"| `{_cell(b.name)}` | `{b.address:#x}` | {_cell(b.evidence)} |" for b in functions]
@@ -330,7 +342,7 @@ def _warnings_md(md: QtMetadata) -> List[str]:
 
 def metadata_plaintext(md: QtMetadata, title: str, *, applied: Sequence[Tuple[str, str]] = (),
                        bindings: Iterable[Binding] = (), edges: Sequence[ConnectEdge] = ()) -> str:
-    found = list(bindings)
+    accessors = _by_class(bindings, properties=True)
     out = [title, "=" * len(title)]
     if not md.classes:
         out.append("No Qt meta objects were found.")
@@ -343,7 +355,7 @@ def metadata_plaintext(md: QtMetadata, title: str, *, applied: Sequence[Tuple[st
     if edges:
         out += ["", "Connections:"] + [f"  {edge.site:#x} {edge.describe()}" for edge in edges[:500]]
     for cls in md.classes[:MAX_REPORT_CLASSES]:
-        out += ["", class_declaration(cls, found)]
+        out += ["", class_declaration(cls, accessors.get(cls.name, ()))]
     if md.warnings:
         out += ["", "Warnings:"] + [f"  {w}" for w in md.warnings[:200]]
     return "\n".join(out) + "\n"

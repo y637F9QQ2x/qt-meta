@@ -26,15 +26,22 @@ from .core.symbols import (DATA, EXTERNAL as SYM_EXTERNAL, FUNCTION, IMPORT_FUNC
                            SymbolTable, is_activate_symbol, mangling_scheme, meta_class_from_symbol)
 
 __all__ = [
-    "ApplyOptions", "ApplySummary", "LOGGER_NAME", "METADATA_KEY", "ViewInputs", "activate_calls", "address_uses",
+    "ApplyOptions", "ApplySummary", "LEGACY_KEY", "LOGGER_NAME", "METADATA_KEY", "STATE_KEY", "STATE_VERSION",
+    "ViewInputs", "activate_calls", "address_uses",
     "apply_bindings", "apply_connections", "apply_metadata", "arch_name", "define_qt_types", "dispatch_cases",
     "image_from_view", "is_default_name", "is_internal_function", "is_windows", "log", "method_functions",
     "method_refs", "remove_comments", "resolve_runtime_links", "scan_ranges", "show_message", "show_report",
-    "string_uses", "ui_enabled", "view_abi", "view_arch", "view_format", "view_inputs", "view_symbols",
+    "string_uses", "ui_enabled", "view_abi", "view_arch", "view_format", "view_inputs", "view_state_found",
+    "view_symbols",
 ]
 
 LOGGER_NAME = "Qt Metadata Recovery"
-METADATA_KEY = "qt_meta"
+#: The per-view state: a summary of the last recovery and the types the plugin defined.
+STATE_KEY = "qt_meta.state"
+STATE_VERSION = 1
+#: Where the first release stored the state, unversioned (read as version 0 when the state key is absent).
+LEGACY_KEY = "qt_meta"
+METADATA_KEY = STATE_KEY
 MAX_IMAGE_BYTES = 1 << 31
 MAX_LOGGED_ERRORS = 20
 #: Instructions before a store that may load the value stored (dynamic initializers).
@@ -136,17 +143,24 @@ def view_abi(bv, symbols: Optional[SymbolTable] = None) -> Abi:
 
 
 def image_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES) -> MemoryImage:
-    """Read every segment of ``bv`` (the whole view when it has none) into a :class:`MemoryImage`."""
+    """Read every segment of ``bv`` (the whole view when it has none) into a :class:`MemoryImage`.
+
+    Only the file-backed start of a segment is read (its ``data_length``): the
+    zero-filled tail of a ``.bss``-like segment holds no moc tables, records or
+    pointer slots, and reading it could make a tiny file cost gigabytes.
+    """
     ptrsize, big_endian = view_arch(bv)
     regions: List[Region] = []
     total = 0
     segments = list(getattr(bv, "segments", None) or [])
     spans = [(s.start, s.end, bool(getattr(s, "readable", True)), bool(getattr(s, "writable", False)),
-              bool(getattr(s, "executable", False))) for s in segments]
+              bool(getattr(s, "executable", False)), getattr(s, "data_length", None)) for s in segments]
     if not spans:
-        spans = [(bv.start, bv.end, True, True, False)]
-    for start, end, readable, writable, executable in spans:
+        spans = [(bv.start, bv.end, True, True, False, None)]
+    for start, end, readable, writable, executable, backed in spans:
         length = end - start
+        if isinstance(backed, int) and not isinstance(backed, bool) and 0 <= backed < length:
+            length = backed
         if length <= 0 or not readable:
             continue
         if total + length > max_bytes:
@@ -630,6 +644,8 @@ class ApplySummary:
     errors: int = 0
     cancelled: bool = False
     reverted: bool = False
+    #: The names of the types this run defined (kept in the view's state as the plugin's own).
+    helper_types: List[str] = field(default_factory=list)
 
     def rows(self) -> List[Tuple[str, str]]:
         rows = [("Symbols named", self.symbols), ("Existing names kept", self.names_kept),
@@ -750,23 +766,41 @@ class _Types:
 
 
 def define_qt_types(bv, md: QtMetadata, summary: ApplySummary) -> str:
-    """Define the moc structures for the layout of ``md``; returns the meta-object type name used."""
+    """Define the moc structures for the layout of ``md``; returns the meta-object type name used.
+
+    A type of the same name that the plugin did not define (according to the
+    view's stored state) is kept: ``QMetaObject`` falls back to
+    ``QtMetaObject``, and an existing ``QByteArrayData``, ``QMetaObjectCall``
+    or ``QtMoc*`` type is left as it is.  The forward declaration of
+    ``QObject`` is never defined.  The names defined are recorded in
+    ``summary.helper_types``.
+    """
     if not md.classes:
         return ""
     cls = md.classes[0]
     name = "QMetaObject"
     existing = bv.get_type_by_name(name)
-    ours = _stored(bv).get("types_defined") or []
+    state = _load_state(bv)
+    ours = set(state["types_defined"]) | set(state["helper_types"])
     if existing is not None and name not in ours:
         name = "QtMetaObject"
     source = type_source(cls.layout, md.ptrsize, meta_object=name, qt_major=cls.qt_major)
     parsed = bv.parse_types_from_string(source)
+    defined: List[str] = []
     for type_name, type_obj in dict(getattr(parsed, "types", None) or {}).items():
+        text = str(type_name)
+        if text == "QObject":
+            continue
+        if text != name and text not in ours and bv.get_type_by_name(text) is not None:
+            log("info", f"kept the existing type {text}")
+            continue
         try:
             bv.define_user_type(type_name, type_obj)
             summary.types_defined += 1
+            defined.append(text)
         except Exception as exc:
             _error(summary, f"could not define the type {type_name}: {exc}")
+    summary.helper_types = defined
     return name
 
 
@@ -834,26 +868,36 @@ def _name_function(bv, addr: int, name: str, summary: ApplySummary) -> bool:
     return named
 
 
-def _store_summary(bv, md: QtMetadata, meta_type: str, merge: bool) -> None:
-    """Store the summary of ``md`` in the view's metadata (``merge``: added to what an earlier run stored)."""
+def _store_summary(bv, md: QtMetadata, meta_type: str, merge: bool, helper_types: Sequence[str] = ()) -> None:
+    """Store the summary of ``md`` as the view's state (``merge``: added to what an earlier run stored).
+
+    The types the plugin defined stay its own: a run that defines no types
+    (the type option off) keeps the names an earlier run recorded.
+    """
+    old = _load_state(bv)
     stored = metadata_summary(md)
-    stored["types_defined"] = [meta_type] if meta_type and md.classes else []
-    old = _stored(bv) if merge else {}
-    if old:
-        objects = {int(a): str(n) for a, n in (old.get("meta_objects") or []) if isinstance(a, int)}
-        objects.update({int(a): str(n) for a, n in stored["meta_objects"]})
+    if meta_type and md.classes:
+        stored["types_defined"] = [meta_type]
+        stored["helper_types"] = sorted(set(helper_types))
+    else:
+        stored["types_defined"] = list(old["types_defined"])
+        stored["helper_types"] = list(old["helper_types"])
+    if merge:
+        objects = {address: name for address, name in old["meta_objects"]}
+        objects.update({address: name for address, name in stored["meta_objects"]})  # type: ignore[misc]
         stored["meta_objects"] = [[a, n] for a, n in sorted(objects.items())]
         stored["classes"] = len(objects)
-        for key in ("revisions", "layouts", "externals", "types_defined"):
-            stored[key] = sorted(set(old.get(key) or []) | set(stored[key]))
-    bv.store_metadata(METADATA_KEY, stored)
+        for key in ("revisions", "layouts", "externals", "types_defined", "helper_types"):
+            stored[key] = sorted(set(old[key]) | set(stored[key]))  # type: ignore[arg-type]
+    stored["version"] = STATE_VERSION
+    bv.store_metadata(STATE_KEY, stored)
 
 
 def apply_metadata(bv, md: QtMetadata, options: ApplyOptions, *, progress: Progress = None,
                    cancelled: Cancelled = None, merge_stored: bool = False) -> ApplySummary:
     """Label and type every meta object, its tables and its ``qt_static_metacall`` in one undo step.
 
-    The view's ``qt_meta`` metadata gets a summary of ``md`` (with
+    The view's ``qt_meta.state`` metadata gets a summary of ``md`` (with
     ``merge_stored``, added to the summary an earlier run stored).
     """
     summary = ApplySummary()
@@ -885,18 +929,69 @@ def apply_metadata(bv, md: QtMetadata, options: ApplyOptions, *, progress: Progr
         summary.reverted = state.reverted
         return summary
     try:
-        _store_summary(bv, md, meta_type if options.type_tables else "", merge_stored)
+        _store_summary(bv, md, meta_type if options.type_tables else "", merge_stored, summary.helper_types)
     except Exception as exc:
         log("debug", f"could not store metadata: {exc}")
     return summary
 
 
-def _stored(bv) -> Dict:
+def _query(bv, key: str) -> Tuple[bool, object]:
+    """``(found, value)`` of the view's metadata ``key``."""
     try:
-        value = bv.query_metadata(METADATA_KEY)
-    except Exception:  # not recovered yet
-        return {}
-    return value if isinstance(value, dict) else {}
+        return True, bv.query_metadata(key)
+    except Exception:  # not stored
+        return False, None
+
+
+def _str_list(value: object) -> List[str]:
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
+def _int_list(value: object) -> List[int]:
+    return [item for item in value if isinstance(item, int) and not isinstance(item, bool)] \
+        if isinstance(value, list) else []
+
+
+def _pair_list(value: object) -> List[List[object]]:
+    if not isinstance(value, list):
+        return []
+    return [[item[0], item[1]] for item in value
+            if isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[0], int) and
+            not isinstance(item[0], bool) and isinstance(item[1], str)]
+
+
+def view_state_found(bv) -> bool:
+    """The view holds state of an earlier recovery (under the current key or the first release's key)."""
+    return _query(bv, STATE_KEY)[0] or _query(bv, LEGACY_KEY)[0]
+
+
+def _load_state(bv) -> Dict[str, list]:
+    """The view's stored state, with only well-typed fields (each one present, empty when missing or corrupt).
+
+    The versioned ``qt_meta.state`` is read when present (a version other than
+    :data:`STATE_VERSION` counts as empty); otherwise the unversioned value the
+    first release stored under ``qt_meta`` is read as version 0.
+    """
+    try:
+        raw: Dict = {}
+        found, value = _query(bv, STATE_KEY)
+        if found:
+            version = value.get("version") if isinstance(value, dict) else None
+            if isinstance(value, dict) and isinstance(version, int) and not isinstance(version, bool) and \
+                    version == STATE_VERSION:
+                raw = value
+        else:
+            found, value = _query(bv, LEGACY_KEY)
+            if found and isinstance(value, dict):
+                raw = value
+        return {"types_defined": _str_list(raw.get("types_defined")),
+                "helper_types": _str_list(raw.get("helper_types")),
+                "layouts": _str_list(raw.get("layouts")), "externals": _str_list(raw.get("externals")),
+                "revisions": _int_list(raw.get("revisions")), "meta_objects": _pair_list(raw.get("meta_objects"))}
+    except Exception as exc:  # a corrupt value must never break a command
+        log("debug", f"ignored the stored state: {exc}")
+        return {"types_defined": [], "helper_types": [], "layouts": [], "externals": [], "revisions": [],
+                "meta_objects": []}
 
 
 def apply_bindings(bv, md: QtMetadata, bindings: Dict[int, Binding], options: ApplyOptions,

@@ -28,7 +28,14 @@ __all__ = ["CODE_KINDS", "SignalSlotString", "find_signal_slot_strings", "parse_
 CODE_KINDS = {"0": "method", "1": "slot", "2": "signal"}
 _STRING = re.compile(r"([012])([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)\s*")
 _LOCATION = re.compile(rb"[\x21-\x7e][\x20-\x7e]{0,500}:\d{1,7}")
-_SCAN = re.compile(rb"(?<![\x20-\x7e])[012][A-Za-z_][A-Za-z0-9_]*\s*\([\x20-\x7e]{0,400}?\)\s*\x00")
+#: A SIGNAL()/SLOT()/METHOD() string with its NUL.  Every part is bounded, so the longest match is
+#: known and the windowed search can overlap its windows by exactly that much (SIGNAL()/SLOT()
+#: never produce identifiers over 1 KiB or whitespace runs over 64 bytes).
+_SCAN = re.compile(rb"(?<![\x20-\x7e])[012][A-Za-z_][A-Za-z0-9_]{0,1023}[ \t\n\r\f\v]{0,64}\([\x20-\x7e]{0,400}?\)"
+                   rb"[ \t\n\r\f\v]{0,64}\x00")
+#: The longest match of :data:`_SCAN`: code, first character, 1023 more, whitespace, ``(``, 400
+#: characters, ``)``, whitespace and the NUL.
+_SCAN_LONGEST = 1 + 1 + 1023 + 64 + 1 + 400 + 1 + 64 + 1
 _KEYWORDS = re.compile(r"\b(?:struct|class|enum|typename|const|volatile)\b")
 #: Spellings of the built-in types Qt treats as one (the key uses the first).
 _SYNONYMS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
@@ -175,7 +182,9 @@ def find_signal_slot_strings(image: MemoryImage, ranges: Optional[Sequence[Tuple
             if should_cancel is not None and should_cancel():
                 raise AnalysisCancelled("search cancelled")
             stop = min(end, pos + window)
-            for match in _SCAN.finditer(data, pos, min(len(data), stop + 512)):
+            # windows overlap by the longest match less one byte, so a string that starts in this
+            # window is matched whole, and the result equals one search over the whole range
+            for match in _SCAN.finditer(data, pos, min(len(data), stop + _SCAN_LONGEST - 1)):
                 if match.start() >= stop:
                     break
                 raw = match.group(0)[:-1]

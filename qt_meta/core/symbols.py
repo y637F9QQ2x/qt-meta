@@ -12,17 +12,22 @@ prefixes and leading underscores, and in demangled form
 (``QObject::staticMetaObject``).  The Qt 6 Windows superclass getter
 ``QMetaObject::staticMetaObject<QObject::staticMetaObject>()`` names its class
 in its template argument.
+
+Recognition is linear in the length of the name, and names longer than
+:data:`MAX_SYMBOL_NAME` are not read at all (real ``staticMetaObject`` and
+getter names are far shorter).  Only ASCII digits count as length prefixes
+and back-references.
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
-__all__ = ["EXTERNAL", "FUNCTION", "DATA", "IMPORT_FUNCTION", "IMPORT_SLOT", "ITANIUM", "MSVC", "MetaSymbol", "Symbol",
-           "SymbolTable", "c_identifier", "is_activate_symbol", "is_strcmp_symbol", "mangling_scheme",
-           "meta_class_from_symbol", "short_name"]
+__all__ = ["EXTERNAL", "FUNCTION", "DATA", "IMPORT_FUNCTION", "IMPORT_SLOT", "ITANIUM", "MAX_SYMBOL_NAME", "MSVC",
+           "MetaSymbol", "Symbol", "SymbolTable", "c_identifier", "is_activate_symbol", "is_strcmp_symbol",
+           "mangling_scheme", "meta_class_from_symbol", "short_name"]
 
 EXTERNAL = "external"
 IMPORT_SLOT = "import-slot"
@@ -37,6 +42,9 @@ _IMPORT_PREFIX = re.compile(r"^(?:__imp_|_imp_)_?")
 _GETTER_HINTS = ("_ZN11QMetaObject16staticMetaObjectI", "??$staticMetaObject@", "QMetaObject::staticMetaObject<")
 #: Longest length prefix of an Itanium source name (a longer digit run is not a mangled name).
 _MAX_LENGTH_DIGITS = 6
+#: Longest symbol name read for a class (moc does not support template Q_OBJECT classes, so real names
+#: are far shorter).
+MAX_SYMBOL_NAME = 4096
 #: The import-thunk prefix alone (``__imp__ZN...`` keeps the mangled name's own underscore).
 _IMPORT_THUNK = re.compile(r"^(?:__imp_|_imp_)")
 #: C++ ABIs told apart by symbol mangling (:func:`mangling_scheme`).
@@ -61,15 +69,30 @@ class MetaSymbol:
     getter: bool
 
 
+def _ascii_digit(ch: str) -> bool:
+    """``ch`` is ``0`` to ``9`` (``str.isdigit`` also accepts characters ``int`` rejects, such as superscripts)."""
+    return "0" <= ch <= "9"
+
+
 def _itanium_classes(name: str) -> Iterator[str]:
-    """The classes of every ``_ZN<names>16staticMetaObjectE`` inside ``name``."""
+    """The classes of every ``_ZN<names>16staticMetaObjectE`` inside ``name``.
+
+    A chain that yields nothing marks the positions it passed through as
+    dead.  Chain positions only increase and a later start never reaches an
+    earlier chain's first position, so a later chain that reaches a dead
+    position would end the same way: it stops there, and the scan is linear.
+    """
+    dead: Set[int] = set()
     start = name.find("_ZN")
     while start >= 0:
         pos = start + 3
         parts: List[str] = []
-        while pos < len(name) and name[pos].isdigit():
+        visited: List[int] = []
+        yielded = False
+        while pos < len(name) and _ascii_digit(name[pos]) and pos not in dead:
+            visited.append(pos)
             end = pos
-            while end < len(name) and name[end].isdigit():
+            while end < len(name) and _ascii_digit(name[end]):
                 end += 1
             if end - pos > _MAX_LENGTH_DIGITS:
                 break
@@ -78,10 +101,13 @@ def _itanium_classes(name: str) -> Iterator[str]:
             if len(part) != length:
                 break
             if part == _META and end + length < len(name) and name[end + length] == "E" and parts:
+                yielded = True
                 yield "::".join(parts)
                 break
             parts.append(part)
             pos = end + length
+        if not yielded:
+            dead.update(visited)
         start = name.find("_ZN", start + 3)
 
 
@@ -95,7 +121,7 @@ def _msvc_scope(name: str, pos: int) -> Optional[str]:
             if parts and name.startswith("2U", pos + 1):
                 return "::".join(reversed(parts))
             return None
-        if ch.isdigit():
+        if _ascii_digit(ch):
             index = int(ch)
             if index >= len(seen):
                 return None
@@ -128,7 +154,7 @@ def meta_class_from_symbol(name: str) -> Optional[MetaSymbol]:
     >>> meta_class_from_symbol("_ZN2fx6Worker16staticMetaObjectE")
     MetaSymbol(class_name='fx::Worker', getter=False)
     """
-    if not name or _META not in name:
+    if not name or len(name) > MAX_SYMBOL_NAME or _META not in name:
         return None
     getter = any(hint in name for hint in _GETTER_HINTS)
     for found in _itanium_classes(name):
@@ -189,12 +215,15 @@ def c_identifier(qualified: str) -> str:
 
 
 class SymbolTable:
-    """Symbols by address (several names may share one address)."""
+    """Symbols by address (several names may share one address); each name is recognized once."""
 
     def __init__(self, symbols: Iterable[Symbol] = ()) -> None:
         self._by_address: Dict[int, List[Symbol]] = {}
+        self._meta: Dict[Symbol, Optional[MetaSymbol]] = {}
         for symbol in symbols:
             self._by_address.setdefault(symbol.address, []).append(symbol)
+            if symbol not in self._meta:
+                self._meta[symbol] = meta_class_from_symbol(symbol.name)
 
     def __len__(self) -> int:
         return sum(len(v) for v in self._by_address.values())
@@ -209,7 +238,7 @@ class SymbolTable:
     def meta_class_at(self, address: int) -> Optional[Tuple[MetaSymbol, Symbol]]:
         """The class named by a ``staticMetaObject`` symbol at ``address``, with that symbol."""
         for symbol in self._by_address.get(address, ()):
-            meta = meta_class_from_symbol(symbol.name)
+            meta = self._meta[symbol]
             if meta is not None:
                 return meta, symbol
         return None
@@ -218,7 +247,7 @@ class SymbolTable:
         """Every symbol that names a ``staticMetaObject`` or a getter of one, in address order."""
         out = []
         for symbol in self:
-            meta = meta_class_from_symbol(symbol.name)
+            meta = self._meta[symbol]
             if meta is not None:
                 out.append((meta, symbol))
         return out

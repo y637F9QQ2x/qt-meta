@@ -1,9 +1,10 @@
 """Write synthetic moc output (string tables, data arrays, meta objects) for every revision.
 
-The writer follows the order in which moc emits strings and tables (as
-described in the qtbase moc sources of each version), independently of the
-parser, which only follows offsets: revisions 7 to 12 write the methods,
-their revisions, the parameter blocks, the properties (with the Qt 5 notify
+Written for this test suite (no moc code is used).  The writer emits the
+tables in the order moc's generated output has them (the format the public
+qtbase headers ``qmetaobject_p.h`` and ``qtmocconstants.h`` describe),
+independently of the parser, which only follows offsets: revisions 7 to 12
+write the methods, their revisions, the parameter blocks, the properties (with the Qt 5 notify
 and revision arrays), the enumerators and the constructors; revision 13
 writes the class infos, properties, enumerators (headers, then key data),
 methods and constructors (headers, then parameter blocks with the revision

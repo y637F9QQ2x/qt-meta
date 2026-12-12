@@ -30,7 +30,12 @@ moc never shares ints between two pieces (tables, parameter blocks, key
 data), so all pieces together fit in the array.  The parser charges every
 piece against the mapped ints before reading it, which bounds the work on a
 corrupt array whose pieces overlap (for example every method pointing at
-one parameter block) by the size of the mapped memory.
+one parameter block) by the size of the mapped memory.  The characters of
+the strings one array refers to are capped too (:data:`MAX_REFERENCED_CHARS`),
+since every reference to a string shares its decoded text but the
+signatures, declarations and reports built from them do not.  An optional
+:class:`budget.WorkBudget` shared by one analysis is charged the same ints
+and characters, which bounds the work over every array the analysis decodes.
 """
 
 from __future__ import annotations
@@ -40,16 +45,20 @@ from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
 from . import constants as C
+from .budget import WorkBudget
 from .errors import LimitError, ParseError
 from .memory import MemoryImage
 from .strings import StringTable
 
-__all__ = ["Argument", "ClassInfo", "EnumKey", "Enumerator", "MAX_ARGC", "MAX_COUNT", "MAX_DATA_UINTS", "Method",
-           "MocData", "Property", "TypeInfo", "parse_moc_data", "read_header"]
+__all__ = ["Argument", "ClassInfo", "EnumKey", "Enumerator", "MAX_ARGC", "MAX_COUNT", "MAX_DATA_UINTS",
+           "MAX_REFERENCED_CHARS", "Method", "MocData", "Property", "TypeInfo", "parse_moc_data", "read_header"]
 
 MAX_DATA_UINTS = 1 << 20
 MAX_COUNT = 1 << 16
 MAX_ARGC = 128
+#: Characters the strings of one data array may add up to, counted per reference (a real class
+#: refers to well under 1 MiB).
+MAX_REFERENCED_CHARS = 1 << 24
 
 
 @dataclass(frozen=True)
@@ -278,11 +287,13 @@ def read_header(image: MemoryImage, address: int) -> Tuple[int, ...]:
 
 class _Parser:
     def __init__(self, image: MemoryImage, address: int, strings: StringTable, strict: bool,
-                 allow_newer: bool) -> None:
+                 allow_newer: bool, work: Optional[WorkBudget] = None) -> None:
         self.data = _Uints(image, address, MAX_DATA_UINTS)
         self.address = address
         self.strings = strings
         self.strict = strict
+        self.work = work
+        self.chars = MAX_REFERENCED_CHARS
         self.warnings: List[str] = []
         self.revision_array = 0
         header = self.data.run(0, C.HEADER_SIZE)
@@ -306,9 +317,18 @@ class _Parser:
         self.budget -= ints
         if self.budget < 0:
             raise ParseError(f"the {what} do not fit in the mapped array (the tables overlap)", self.address)
+        if self.work is not None:
+            self.work.take("ints", ints, self.address)
 
     def string(self, index: int) -> str:
-        return self.strings.get(index)
+        """String ``index``, counted against the characters one array may refer to."""
+        text = self.strings.get(index)
+        self.chars -= len(text)
+        if self.chars < 0:
+            raise LimitError("the strings the data array refers to exceed 16 MiB", self.address)
+        if self.work is not None:
+            self.work.take("chars", len(text), self.address)
+        return text
 
     def type_info(self, raw: int) -> TypeInfo:
         if raw & C.IS_UNRESOLVED_TYPE:
@@ -498,13 +518,14 @@ class _Parser:
 
 
 def parse_moc_data(image: MemoryImage, address: int, strings: StringTable, *, strict: bool = True,
-                   allow_newer: bool = False) -> MocData:
+                   allow_newer: bool = False, budget: Optional[WorkBudget] = None) -> MocData:
     """Decode the data array at ``address`` with its string table.
 
     ``strict`` adds the invariants every moc version keeps (empty tables have
     offset 0, signals come first, only known flag bits, built-in type ids
     below the user-type range, an end-of-data marker); the scanner uses it to
     reject look-alikes.  ``allow_newer`` reads revisions above 13 with the
-    revision 13 rules (and says so in :attr:`MocData.warnings`).
+    revision 13 rules (and says so in :attr:`MocData.warnings`).  ``budget`` (shared by one
+    analysis) is charged the ints and the referenced characters of the array.
     """
-    return _Parser(image, address, strings, strict, allow_newer).parse()
+    return _Parser(image, address, strings, strict, allow_newer, budget).parse()

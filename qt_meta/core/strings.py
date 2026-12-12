@@ -22,13 +22,21 @@ the terminator of the one before, so a table whose strings overlap is
 rejected: the decoded characters of a table never exceed the bytes it
 spans (corrupt or hostile offsets cannot make one table decode the same
 bytes over and over).
+
+Each string is decoded once, when its table is read; every lookup returns the
+same ``str``.  An optional :class:`budget.WorkBudget` (one per analysis) is
+charged one unit per decoded entry and the characters decoded, and the
+offset table is read entry by entry, so a table that fails part-way costs
+only what it decoded.
 """
 
 from __future__ import annotations
 
+import struct
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
+from .budget import WorkBudget
 from .errors import LimitError, ParseError
 from .memory import MemoryImage
 
@@ -49,10 +57,7 @@ class StringEntry:
     address: int
     size: int
     raw: bytes
-
-    @property
-    def text(self) -> str:
-        return self.raw.decode("utf-8", errors="replace")
+    text: str
 
     @property
     def end(self) -> int:
@@ -114,32 +119,45 @@ def _terminated(image: MemoryImage, addr: int, size: int) -> bytes:
 def _entry(image: MemoryImage, index: int, start: int, size: int, previous_end: int) -> StringEntry:
     if start < previous_end:
         raise ParseError(f"string {index} overlaps the string before it", start)
-    return StringEntry(start, size, _terminated(image, start, size))
+    raw = _terminated(image, start, size)
+    return StringEntry(start, size, raw, raw.decode("utf-8", errors="replace"))
 
 
-def read_qt6_strings(image: MemoryImage, address: int, *, max_strings: int = MAX_STRINGS) -> StringTable:
-    """Decode a Qt 6 ``offsetsAndSizes`` string table at ``address``."""
+def _take(budget: Optional[WorkBudget], kind: str, amount: int, address: int) -> None:
+    if budget is not None:
+        budget.take(kind, amount, address)
+
+
+def read_qt6_strings(image: MemoryImage, address: int, *, max_strings: int = MAX_STRINGS,
+                     budget: Optional[WorkBudget] = None) -> StringTable:
+    """Decode a Qt 6 ``offsetsAndSizes`` string table at ``address`` (``budget``: see the module notes)."""
     first = image.u32(address)
     if first == 0 or first % 8:
         raise ParseError(f"first string offset {first:#x} is not the size of an offset table", address)
     count = first // 8
     if count > max_strings:
         raise LimitError(f"{count} strings", address)
-    table = image.u32s(address, 2 * count)
+    table = image.view(address, first)
+    if len(table) < first:
+        raise ParseError(f"read of {first} bytes outside the mapped memory", address)
+    pair = struct.Struct(image.order + "II").unpack_from
     entries: List[StringEntry] = []
     end = address + first
     for index in range(count):
-        offset, size = table[2 * index], table[2 * index + 1]
+        _take(budget, "strings", 1, address)
+        offset, size = pair(table, 8 * index)
         if offset < first:
             raise ParseError(f"string {index} starts inside the offset table", address)
         entry = _entry(image, index, address + offset, size, end)
+        _take(budget, "chars", len(entry.raw), address)
         entries.append(entry)
         end = entry.end
     return StringTable(address, QT6, tuple(entries), first)
 
 
-def read_qt5_strings(image: MemoryImage, address: int, *, max_strings: int = MAX_STRINGS) -> StringTable:
-    """Decode a Qt 5 ``QByteArrayData`` string table at ``address``."""
+def read_qt5_strings(image: MemoryImage, address: int, *, max_strings: int = MAX_STRINGS,
+                     budget: Optional[WorkBudget] = None) -> StringTable:
+    """Decode a Qt 5 ``QByteArrayData`` string table at ``address`` (``budget``: see the module notes)."""
     ptr = image.ptrsize
     entry_size = 24 if ptr == 8 else 16
     offset_at = 16 if ptr == 8 else 12
@@ -167,20 +185,23 @@ def read_qt5_strings(image: MemoryImage, address: int, *, max_strings: int = MAX
     entries: List[StringEntry] = []
     end = chars
     for index in range(count):
+        _take(budget, "strings", 1, address)
         size, offset = header(index)
         start = address + index * entry_size + offset
         if start < chars:
             raise ParseError(f"string {index} starts inside the header array", address)
         entry = _entry(image, index, start, size, end)
+        _take(budget, "chars", len(entry.raw), address)
         entries.append(entry)
         end = entry.end
     return StringTable(address, QT5, tuple(entries), first)
 
 
-def read_strings(image: MemoryImage, address: int, kind: str, *, max_strings: int = MAX_STRINGS) -> StringTable:
+def read_strings(image: MemoryImage, address: int, kind: str, *, max_strings: int = MAX_STRINGS,
+                 budget: Optional[WorkBudget] = None) -> StringTable:
     """Decode the string table at ``address`` in format ``kind`` (:data:`QT5` or :data:`QT6`)."""
     if kind == QT5:
-        return read_qt5_strings(image, address, max_strings=max_strings)
+        return read_qt5_strings(image, address, max_strings=max_strings, budget=budget)
     if kind == QT6:
-        return read_qt6_strings(image, address, max_strings=max_strings)
+        return read_qt6_strings(image, address, max_strings=max_strings, budget=budget)
     raise ParseError(f"unknown string table format {kind!r}", address)

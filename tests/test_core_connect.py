@@ -61,6 +61,31 @@ def test_find_signal_slot_strings():
         find_signal_slot_strings(image, should_cancel=lambda: True)
 
 
+def test_long_strings_across_a_window_boundary():
+    name = "v" * 300
+    params = ",".join(["int"] * 98)  # 391 characters: close to the 400 the pattern allows
+    long = f"2{name}({params})".encode()
+    assert len(long) > 512
+    blob = b"\0" * (1024 - 10) + long + b"\0" + b"\x001show(int)\0" + b"\0" * 64
+    image = MemoryImage([Region(0x1000, blob)])
+    found = find_signal_slot_strings(image, window=1024)
+    assert [(s.address, s.name) for s in found] == [(0x1000 + 1014, name), (0x1000 + 1014 + len(long) + 2, "show")]
+
+
+def test_windowed_search_equals_one_search():
+    parts = [b"\0junk\0", b"2valueChanged(int)\0main.cpp:7\0", b"1show( int )\0", b"x2notastring(int)\0",
+             b"2" + b"w" * 1000 + b"(" + b"QString," * 49 + b"int)\0", b"0m()\0", b"\x011slot( )\0",
+             b"2" + b"n" * 1100 + b"()\0", b"2spaced" + b" " * 70 + b"()\0", b"1tab\t\t()\t\0"]
+    blob = b"".join(parts * 3)
+    image = MemoryImage([Region(0x1000, blob), Region(0x20000, b"\0" * 333 + blob)])
+    whole = find_signal_slot_strings(image, window=1 << 20)
+    # per copy: valueChanged, show, the 1001-character name, m, slot and tab (identifiers over 1 KiB and
+    # whitespace runs over 64 bytes are not SIGNAL()/SLOT() output)
+    assert len(whole) == 2 * 3 * 6
+    for window in (7, 64, 513, 1000, 1557, 4096):
+        assert find_signal_slot_strings(image, window=window) == whole, window
+
+
 def classes():
     builder = ImageBuilder()
     builder.add_class(sample_class(), 12)

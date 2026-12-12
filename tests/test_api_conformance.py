@@ -94,7 +94,7 @@ CLASS_ATTRIBUTES = {
     ("binaryview.py", "BinaryView"): ["start", "end", "arch", "platform", "view_type", "file", "parent_view",
                                       "segments", "sections", "functions", "address_size", "endianness",
                                       "session_data", "address_comments"],
-    ("binaryview.py", "Segment"): ["start", "end", "executable", "readable", "writable"],
+    ("binaryview.py", "Segment"): ["start", "end", "executable", "readable", "writable", "data_length"],
     ("binaryview.py", "Section"): ["name", "start", "end", "semantics"],
     ("function.py", "Function"): ["start", "name", "symbol", "arch", "platform", "view", "comments", "basic_blocks",
                                   "parameter_vars", "hlil", "is_thunk", "type"],

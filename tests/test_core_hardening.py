@@ -14,25 +14,32 @@ from __future__ import annotations
 
 import random
 import struct
+import time
 
 import pytest
 
+from qt_meta.core import budget as budget_module
 from qt_meta.core import constants as C
+from qt_meta.core import symbols as symbols_module
+from qt_meta.core.budget import WorkBudget
 from qt_meta.core.cgen import data_spans
 from qt_meta.core.connect import AddressUse, MethodIndex, MethodRef, StringUse, pair_address_uses, pair_string_uses
-from qt_meta.core.errors import LimitError, ParseError
+from qt_meta.core.errors import AnalysisCancelled, LimitError, ParseError
 from qt_meta.core.memory import MemoryImage, Region
 from qt_meta.core.metacall import Abi, DispatchCase, bind_dispatch, method_prototype
 from qt_meta.core.metaobject import Layout, parse_meta_object
 from qt_meta.core.model import QtMetadata
+from qt_meta.core.moc import MAX_REFERENCED_CHARS, parse_moc_data
 from qt_meta.core import recover
-from qt_meta.core.recover import analyze_image
+from qt_meta.core.recover import AnalysisOptions, analyze_image, parse_class_at
 from qt_meta.core.report import class_declaration, declarations_text, metadata_markdown
 from qt_meta.core.signatures import MAX_TEMPLATE_DEPTH, parse_signal_slot, signature_key, type_key
 from qt_meta.core.strings import read_qt5_strings, read_qt6_strings
-from qt_meta.core.symbols import ITANIUM, MSVC, mangling_scheme, meta_class_from_symbol
+from qt_meta.core.symbols import (DATA, ITANIUM, MSVC, MetaSymbol, Symbol, SymbolTable, mangling_scheme,
+                                  meta_class_from_symbol)
 
 from mocgen import FClass, FEnum, FMethod, FProperty, ImageBuilder, string_table
+from qtfixtures import FIXTURES, load
 
 # --------------------------------------------------------------------------- randomized round trips
 
@@ -530,3 +537,188 @@ def test_class_parameters_per_abi():
     mingw = Abi(ptrsize=8, long_size=4)
     assert method_prototype(_class_with(constructors=[FMethod("", "", [("int", "x")])]), ctor, mingw) == \
         "void f(struct C* this, int32_t x)"
+
+
+# --------------------------------------------------------------------------- work bounds of one analysis
+
+
+def _recording_budgets(monkeypatch) -> list:
+    """Make the analysis keep every budget it creates in the returned list."""
+    made = []
+
+    class Recording(WorkBudget):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+    monkeypatch.setattr(recover, "WorkBudget", Recording)
+    return made
+
+
+def test_work_budget_counters():
+    budget = WorkBudget(ints=10, strings=1, chars=5)
+    budget.take("ints", 10)
+    budget.take("strings", 1)
+    assert (budget.ints, budget.strings, budget.chars, budget.spent) == (0, 0, 5, None)
+    with pytest.raises(LimitError, match="budget for ints is spent") as info:
+        budget.take("ints", 1, 0x40)
+    assert info.value.offset == 0x40 and budget.spent == "ints" and budget.ints == 0
+    with pytest.raises(LimitError, match="budget for ints is spent"):  # once spent, nothing more of any kind
+        budget.take("chars", 1)
+    assert budget.chars == 5
+    with pytest.raises(ValueError):
+        WorkBudget().take("bytes", 1)
+    default = WorkBudget()
+    assert (default.ints, default.strings, default.chars) == (1 << 22, 1 << 22, 1 << 27)
+
+
+def _long_string_image(methods: int = 300, argc: int = 128) -> MemoryImage:
+    """A Qt 6 table ``["A", 1 MiB of "x"]``, a revision-12 array whose methods all share one parameter block
+    naming the long string (types ``0x80000001``, names 1), and a record pointing at both."""
+    strings = string_table(["A", "x" * (1 << 20)], False, 8, False)
+    params_at = C.HEADER_SIZE + 6 * methods
+    header = [12, 0, 0, 0, methods, C.HEADER_SIZE, 0, 0, 0, 0, 0, 0, 0, 0]
+    words = header + [0, argc, params_at, 0, 0x0A, 0] * methods + [C.IS_UNRESOLVED_TYPE | 1] * (1 + argc) + \
+        [1] * argc + [0]
+    tail = bytes(4 * (methods * (6 + 1 + 2 * argc) + 64))  # mapped room for every block the methods charge
+    record = struct.pack("<7Q", 0, 0x1000, 0x400000, 0, 0, 0, 0)
+    return MemoryImage([Region(0x1000, strings, ".rodata"),
+                        Region(0x400000, struct.pack(f"<{len(words)}I", *words) + tail, ".rodata.moc"),
+                        Region(0x800000, record, ".data", writable=True)])
+
+
+def test_one_long_string_referenced_many_times_is_capped():
+    image = _long_string_image()
+    table = read_qt6_strings(image, 0x1000)
+    assert table.get(1) is table.get(1) and len(table.get(1)) == 1 << 20  # decoded once, shared by every lookup
+    assert table.strings[1] is table.get(1)
+    for strict in (True, False):  # 300 methods x 257 references of 1 MiB: 75 GiB of text without the cap
+        with pytest.raises(LimitError, match="exceed 16 MiB"):
+            parse_moc_data(image, 0x400000, table, strict=strict)
+    md = analyze_image(image)
+    assert md.classes == () and md.stat("records rejected") >= 1
+    with pytest.raises(ParseError, match="no meta object"):
+        parse_class_at(image, 0x800000)
+    # the cap counts characters per reference: a real class refers to far less
+    assert MAX_REFERENCED_CHARS == 1 << 24
+
+
+def _shared_method_table_image(headers: int, methods: int, argc: int = 128) -> MemoryImage:
+    """``headers`` data-array headers before one method table that all of them use (``methods`` methods of
+    ``argc`` parameters, every parameter block in a zero region), with one record per header."""
+    base = 0x400000
+    table_at = 4096
+    block = (table_at + 24 * methods) // 4 + 16  # parameter index (relative to each header) past the table
+    blob = bytearray()
+    for i in range(headers):
+        blob += struct.pack("<14I", 12, 0, 0, 0, methods, (table_at - 56 * i) // 4, 0, 0, 0, 0, 0, 0, 0, 0)
+    blob += bytes(table_at - len(blob))
+    blob += struct.pack(f"<{6 * methods}I", *([0, argc, block, 0, 0, 0] * methods))
+    blob += bytes(56 * headers + 4 * (C.HEADER_SIZE + (6 + 1 + 2 * argc) * methods + 64))
+    records = b"".join(struct.pack("<7Q", 0, 0x1000, base + 56 * i, 0, 0, 0, 0) for i in range(headers))
+    return MemoryImage([Region(0x1000, string_table(["A"], False, 8, False), ".rodata"),
+                        Region(base, bytes(blob), ".rodata.moc"), Region(0x800000, records, ".data", writable=True)])
+
+
+def test_headers_sharing_one_method_table_spend_the_analysis_budget(monkeypatch):
+    # each header decodes as a class of its own; the budget is scaled down to keep the test fast (the
+    # defaults are checked against every fixture below)
+    monkeypatch.setattr(budget_module, "MAX_WORK_INTS", 1 << 17)
+    made = _recording_budgets(monkeypatch)
+    image = _shared_method_table_image(40, 40)
+    single = parse_moc_data(image, 0x400000, read_qt6_strings(image, 0x1000))
+    assert len(single.methods) == 40 and all(len(m.arguments) == 128 for m in single.methods)
+    md = analyze_image(image)
+    arguments = sum(len(m.arguments) for c in md.classes for m in c.moc.methods)
+    assert 0 < len(md.classes) < 40 and arguments < WorkBudget().ints
+    assert recover.BUDGET_NOTE in md.warnings and md.warnings.count(recover.BUDGET_NOTE) == 1
+    assert made[0].spent == "ints"
+
+
+@pytest.mark.parametrize("name", FIXTURES)
+def test_fixtures_fit_the_default_budget(name, monkeypatch):
+    made = _recording_budgets(monkeypatch)
+    fx = load(name)
+    md = analyze_image(fx.image(), symbols=fx.symbols(), options=AnalysisOptions(layouts=fx.layouts,
+                                                                                 runtime_links=fx.windows),
+                       arch=fx.arch)
+    assert md.classes and recover.BUDGET_NOTE not in md.warnings
+    assert made[0].spent is None and made[0].ints > WorkBudget().ints // 2
+
+
+def test_string_tables_sharing_one_offset_array_cost_at_most_the_budget(monkeypatch):
+    # tables at A + 8k reuse one offset array (entry j: offset 8M + 2j, size 1) and one run of "a\0":
+    # table k decodes about M - 5k strings before it runs off the characters, M^2 / 40 in all without a budget
+    monkeypatch.setattr(budget_module, "MAX_WORK_STRINGS", 1 << 16)
+    made = _recording_budgets(monkeypatch)
+    count = 1 << 15
+    base = 0x100000
+    tables = b"".join(struct.pack("<II", 8 * count + 2 * j, 1) for j in range(count)) + b"a\0" * count
+    header = struct.pack("<15I", 12, *([0] * 14))  # class name 0, no tables, the end marker
+    records = b"".join(struct.pack("<7Q", 0, base + 8 * k, 0x800000, 0, 0, 0, 0) for k in range(0, count, 4))
+    image = MemoryImage([Region(base, tables, ".rodata"), Region(0x800000, header, ".rodata.moc"),
+                         Region(0x900000, records, ".data", writable=True)])
+    started = time.perf_counter()
+    md = analyze_image(image)
+    assert time.perf_counter() - started < 30
+    decoded = WorkBudget().strings - made[0].strings
+    assert 0 < decoded <= WorkBudget().strings and made[0].spent == "strings"
+    assert recover.BUDGET_NOTE in md.warnings
+    assert [c.name for c in md.classes] == ["a"]  # the table at A itself is valid
+
+
+def test_cancellation_is_polled_before_every_attempt(monkeypatch):
+    builder = ImageBuilder()
+    placed = builder.add_class(FClass("A", slots=[FMethod("s")]), 12)
+    builder._align(builder.data, 8)
+    for _ in range(1100):  # more pointer hits than the hit loop polls for
+        builder.data += builder.ptr(placed.data)
+    image = builder.image()
+    calls = []
+    original = recover.parse_meta_object
+
+    def counting(*args, **kwargs):
+        calls.append(args[1])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(recover, "parse_meta_object", counting)
+    with pytest.raises(AnalysisCancelled):
+        analyze_image(image, should_cancel=lambda: len(calls) >= 2)
+    assert 2 <= len(calls) <= 4
+
+
+# --------------------------------------------------------------------------- symbol names at scale
+
+
+def test_itanium_scan_is_exact_and_linear():
+    # a failed chain must not hide a later chain that starts inside it: resuming the scan where the failed
+    # chain stopped would lose this class
+    assert meta_class_from_symbol("_ZN5_ZN7QObject16staticMetaObjectE") == MetaSymbol("QObject", False)
+    suffix = "Y_ZN7QObject16staticMetaObjectE"  # every chain of the "_ZN3" run fails just before the suffix
+    started = time.perf_counter()
+    assert meta_class_from_symbol("_ZN3" * 1000 + suffix) == MetaSymbol("QObject", False)
+    assert meta_class_from_symbol("_ZN3" * 50_000 + suffix) is None  # longer than MAX_SYMBOL_NAME
+    assert next(symbols_module._itanium_classes("_ZN3" * 50_000 + suffix)) == "QObject"
+    assert time.perf_counter() - started < 10  # each start re-walked the run: minutes for the last name
+    assert symbols_module.MAX_SYMBOL_NAME == 4096
+    assert meta_class_from_symbol(" " * 4000 + "QObject::staticMetaObject") == MetaSymbol("QObject", False)
+    assert meta_class_from_symbol(" " * 5000 + "QObject::staticMetaObject") is None
+
+
+def test_symbol_table_recognizes_each_name_once(monkeypatch):
+    calls = []
+    original = symbols_module.meta_class_from_symbol
+
+    def counting(name):
+        calls.append(name)
+        return original(name)
+
+    monkeypatch.setattr(symbols_module, "meta_class_from_symbol", counting)
+    qobject = Symbol(0x10, "_ZN7QObject16staticMetaObjectE", DATA)
+    table = SymbolTable([qobject, Symbol(0x10, "other", DATA), qobject])
+    assert len(calls) == 2
+    for _ in range(5):
+        assert table.meta_class_at(0x10) == (MetaSymbol("QObject", False), qobject)
+        assert table.meta_class_at(0x20) is None
+    assert [m.class_name for m, _s in table.meta_symbols()] == ["QObject", "QObject"]
+    assert len(calls) == 2

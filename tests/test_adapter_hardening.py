@@ -1,10 +1,13 @@
-"""bn_adapter: the C++ ABI from the symbols, operator new in constructor cases, and exact connect pairing."""
+"""bn_adapter: the C++ ABI from the symbols, operator new in constructor cases, exact connect pairing, and
+symbol names and stored state that are not what the plugin wrote."""
 
 from __future__ import annotations
 
+import binaryninja as bn
 import pytest
 
 from qt_meta import bn_adapter as adapter
+from qt_meta import plugin
 from qt_meta.core import constants as C
 from qt_meta.core.connect import MethodIndex, pair_string_uses
 from qt_meta.core.metacall import DispatchCase, bind_dispatch, method_prototype
@@ -129,8 +132,6 @@ def test_string_uses_without_il_fall_back_to_positions():
 
 
 def test_string_arguments_walk_only_what_is_needed():
-    import binaryninja as bn
-
     view, builder, counter, display, activate, signal_string, slot_string, code = synthetic_view()
     accessed = []
 
@@ -185,3 +186,108 @@ def test_call_parameters_of_odd_instructions():
     assert adapter._call_params(Odd()) == [] and not adapter._constant_arguments(Odd())
     assert adapter._constant_arguments(call(0x10, const(8), node(Op.HLIL_ZX, src=const(1))))
     assert not adapter._constant_arguments(call(0x10)) and not adapter._constant_arguments(call(0x10, var(None)))
+
+
+# --------------------------------------------------------------------------- symbol names
+
+
+def test_view_symbols_with_non_ascii_digits():
+    view = bn.BinaryView(b"")
+    for address, name in ((0x10, "_ZN²staticMetaObject"), (0x20, "_ZN1²QObject16staticMetaObjectE"),
+                          (0x30, "?staticMetaObject@²@@2UQMetaObject@@B"),
+                          (0x40, "_ZN7QObject16staticMetaObjectE")):
+        view.define_auto_symbol(bn.CoreSymbol(bn.SymbolType.DataSymbol, address, name))
+    table, activate = adapter.view_symbols(view)  # used to raise ValueError, failing every command
+    addresses = {s.address for s in table}
+    assert 0x40 in addresses and not addresses & {0x10, 0x20} and activate == []
+
+
+# --------------------------------------------------------------------------- stored state
+
+
+CORRUPT_STATES = [5, 1.5, "QMetaObject", [1], {"types_defined": 5}, {"types_defined": "QMetaObjectX"},
+                  {"meta_objects": [1, [2], ["a", "b"], [3, "C", 4]]}, {"revisions": [[1]]},
+                  {"version": 99, "types_defined": ["QMetaObject"]}, {"version": True, "classes": "x"},
+                  {"layouts": [True, 3], "externals": {"a": 1}, "helper_types": [1.5, 2]}]
+
+
+def _label(view, md, **kwargs):
+    return adapter.apply_metadata(view, md, plugin.Options().apply_options("label"), **kwargs)
+
+
+def _assert_clean_state(stored):
+    assert stored["version"] == adapter.STATE_VERSION and isinstance(stored["classes"], int)
+    for key in ("types_defined", "helper_types", "layouts", "externals"):
+        assert all(isinstance(item, str) for item in stored[key]), key
+    assert all(isinstance(r, int) and not isinstance(r, bool) for r in stored["revisions"])
+    assert all(isinstance(a, int) and isinstance(n, str) for a, n in stored["meta_objects"])
+
+
+@pytest.mark.parametrize("merge", [False, True])
+@pytest.mark.parametrize("key", [adapter.LEGACY_KEY, adapter.STATE_KEY])
+@pytest.mark.parametrize("value", CORRUPT_STATES, ids=repr)
+def test_corrupt_stored_state_is_tolerated(value, key, merge):
+    view = view_from_fixture(load("qt693-elf-x86_64"))
+    inputs, md = _analyzed(view)
+    view.store_metadata(key, value)
+    summary = _label(view, md, merge_stored=merge)
+    assert summary.errors == 0 and not summary.cancelled
+    stored = view.query_metadata(adapter.STATE_KEY)
+    _assert_clean_state(stored)
+    assert stored["types_defined"] == ["QMetaObject"] and stored["classes"] == len(md.classes)
+    assert {"QMetaObject", "QtMocHeader"} <= set(stored["helper_types"])
+    assert adapter.view_state_found(view)
+
+
+@pytest.mark.parametrize("key", [adapter.LEGACY_KEY, adapter.STATE_KEY])
+def test_a_substring_never_claims_a_foreign_type(key):
+    view = view_from_fixture(load("qt693-elf-x86_64"))
+    inputs, md = _analyzed(view)
+    foreign = bn.Type("struct", 8, "struct QMetaObject")
+    view.define_user_type("QMetaObject", foreign)
+    view.store_metadata(key, {"types_defined": "QMetaObjectX"})  # "QMetaObject" in "QMetaObjectX" is true
+    assert _label(view, md).errors == 0
+    assert view.get_type_by_name("QMetaObject") is foreign
+    assert str(view.get_data_var_at(md.find("Counter").address).type) == "struct QtMetaObject"
+    assert view.query_metadata(adapter.STATE_KEY)["types_defined"] == ["QtMetaObject"]
+
+
+def test_state_of_the_first_release_is_migrated():
+    view = view_from_fixture(load("qt693-elf-x86_64"))
+    inputs, md = _analyzed(view)
+    view.define_user_type("QMetaObject", bn.Type("struct", 8, "struct QMetaObject"))
+    view.store_metadata(adapter.LEGACY_KEY, {"classes": 1, "types_defined": ["QMetaObject"],
+                                             "meta_objects": [[1, "Old"]], "revisions": [8]})
+    assert adapter.view_state_found(view)
+    _label(view, md, merge_stored=True)
+    stored = view.query_metadata(adapter.STATE_KEY)
+    _assert_clean_state(stored)
+    assert stored["types_defined"] == ["QMetaObject"] and [1, "Old"] in stored["meta_objects"]
+    assert stored["classes"] == len(md.classes) + 1 and stored["revisions"] == [8, 13]
+    assert str(view.get_data_var_at(md.find("Counter").address).type) == "struct QMetaObject"
+    # once the state key exists the legacy key is not read, and another state version counts as empty
+    view.store_metadata(adapter.STATE_KEY, {"version": 2, "types_defined": ["QMetaObject"]})
+    assert adapter._load_state(view)["types_defined"] == []
+    assert not adapter.view_state_found(bn.BinaryView(b""))
+
+
+def test_unreadable_state_counts_as_empty():
+    class Hostile(dict):
+        def get(self, *args):
+            raise RuntimeError("corrupt")
+
+    view = bn.BinaryView(b"")
+    view.query_metadata = lambda key: Hostile(version=1)
+    assert adapter._load_state(view) == {"types_defined": [], "helper_types": [], "layouts": [], "externals": [],
+                                         "revisions": [], "meta_objects": []}
+    assert any("ignored the stored state" in t for _l, t, _g in bn.LOG)
+
+
+def test_a_run_without_types_keeps_the_types_recorded_before():
+    view = view_from_fixture(load("qt693-elf-x86_64"))
+    inputs, md = _analyzed(view)
+    _label(view, md)
+    adapter.apply_metadata(view, md, plugin.Options().apply_options("methods"))  # defines no types
+    assert view.query_metadata(adapter.STATE_KEY)["types_defined"] == ["QMetaObject"]
+    _label(view, md)  # the plugin's own QMetaObject is still recognized
+    assert str(view.get_data_var_at(md.find("Counter").address).type) == "struct QMetaObject"

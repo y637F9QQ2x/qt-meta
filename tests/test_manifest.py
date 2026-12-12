@@ -94,7 +94,7 @@ def test_name_and_description(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.match(version) and SERVER_VERSION_RE.match(version) and len(version) <= 16
-    assert version == "1.0.0"
+    assert version == "1.0.1"
     from qt_meta import __version__
 
     assert __version__ == version
@@ -122,6 +122,50 @@ def test_line_endings_and_attributes():
     assert (ROOT / ".gitattributes").read_text(encoding="utf-8").strip() == "* text=auto eol=lf"
     workflows = ROOT / ".github" / "workflows"
     assert (workflows / "ci.yml").is_file() and (workflows / "release.yml").is_file()
+
+
+def test_every_command_and_setting_is_documented(manifest):
+    from qt_meta import plugin
+
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    for _method, name, _description, _action, _check in plugin.COMMANDS:
+        assert name in manifest["longdescription"], name
+        assert name in readme, name
+    for name, props in plugin.SETTINGS:
+        assert f"qt_meta.{name}" in readme and props["title"] in readme, name
+
+
+def test_undo_steps_are_described_per_stage(manifest):
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    for text in (manifest["longdescription"], readme):
+        flat = " ".join(text.split())
+        if "one undo step" in flat:
+            assert "each stage of a command is one undo step" in flat
+        assert "the changes of a command are one undo step" not in flat
+
+
+def test_engineering_configuration():
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    for line in ("fail_under = 90", "branch = true", 'include = ["qt_meta/core/*"]'):
+        assert line in pyproject, line
+    workflows = ROOT / ".github" / "workflows"
+    ci = (workflows / "ci.yml").read_text(encoding="utf-8")
+    for text in ("fail-fast: false", "[ubuntu-latest, windows-latest, macos-latest]",
+                 '["3.10", "3.11", "3.12", "3.13"]'):
+        assert text in ci, text
+    assert "Vector35/plugin_actions@v1" in (workflows / "release.yml").read_text(encoding="utf-8")
+
+
+def test_readme_credits_prior_art_without_a_byline():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "Kazuma Matsumoto" not in readme
+    flat = " ".join(readme.split())
+    for name in ("QtREAnalyzer", "QtRE", "QtMetaParser", "Pistelli", "diommsantos", "OSUSecLab", "Haohuang Wen",
+                 "Zhiqiang Lin", "fjqisba", "Apache-2.0", "MIT"):
+        assert name in readme, name
+    assert "not affiliated with or endorsed by" in flat
+    assert "No code from these projects is used; this implementation follows the public" in flat
+    assert readme.rstrip().endswith("MIT, see [LICENSE](LICENSE).")
 
 
 def test_no_attribution_or_bylines():

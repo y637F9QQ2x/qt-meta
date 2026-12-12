@@ -171,6 +171,30 @@ def test_overlapping_regions_are_reported():
     assert any("overlaps" in w for w in md.warnings) and md.find("Counter") is not None
 
 
+def test_read_write_execute_memory_is_searched():
+    """A binary whose data sits in a read-write-execute segment (ld -N, firmware, RWX sections)."""
+    builder, counter, worker, gadget = family(12)
+    image = builder.image()
+    merged_names = (".rodata", ".data", ".text")
+    lo = min(r.start for r in image.regions if r.name in merged_names)
+    hi = max(r.end for r in image.regions if r.name in merged_names)
+    blob = bytearray(hi - lo)
+    for region in image.regions:
+        if region.name in merged_names:
+            blob[region.start - lo:region.end - lo] = region.data
+    rest = [r for r in image.regions if r.name not in merged_names]
+    rwx = Region(lo, bytes(blob), "rwx", True, True, True)
+    names = {c.name for c in analyze_image(image, symbols=builder.symbol_table()).classes}
+    assert names == {"Counter", "fx::Worker", "Point"}
+    only = MemoryImage([rwx] + rest, ptrsize=8)
+    assert {c.name for c in analyze_image(only, symbols=builder.symbol_table()).classes} == names
+    # beside a read-only code segment, the read-write-execute one is still searched (and the code is not)
+    code = Region(0x1000, struct.pack("<Q", counter.data) + b"\xc3" * 8, "code", True, False, True)
+    mixed = MemoryImage([code, rwx] + rest, ptrsize=8)
+    assert {c.name for c in analyze_image(mixed, symbols=builder.symbol_table()).classes} == names
+    assert find_pointer_slots(mixed, {counter.data}) == find_pointer_slots(only, {counter.data})
+
+
 def test_cancellation_and_progress():
     builder, *_ = family(12)
     messages = []

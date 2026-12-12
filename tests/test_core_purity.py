@@ -16,8 +16,8 @@ ENTRY = ROOT / "__init__.py"
 TESTS = sorted((ROOT / "tests").rglob("*.py"))
 LOCAL_NAMES = {PACKAGE.name} | {p.stem for p in SOURCES} | {"core"}
 STDLIB_FOR_CORE = {"__future__", "bisect", "dataclasses", "enum", "functools", "re", "struct", "types", "typing"}
-FORBIDDEN_MODULES = {"subprocess", "socket", "urllib", "http", "ftplib", "smtplib", "telnetlib", "ctypes", "pickle",
-                     "marshal", "shelve", "requests", "multiprocessing", "webbrowser", "tomllib", "asyncio"}
+FORBIDDEN_MODULES = {"subprocess", "socket", "ssl", "urllib", "http", "ftplib", "smtplib", "telnetlib", "ctypes",
+                     "pickle", "marshal", "shelve", "requests", "multiprocessing", "webbrowser", "tomllib", "asyncio"}
 FORBIDDEN_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
 FORBIDDEN_TYPING = {"Self", "override", "TypeAliasType", "ReadOnly", "TypeIs"}
 POST_310_NODES = {"TryStar", "TypeAlias", "TypeVar", "ParamSpec", "TypeVarTuple"}
@@ -95,7 +95,8 @@ def test_no_dangerous_code(path):
             if isinstance(func, ast.Name):
                 assert func.id not in FORBIDDEN_CALLS, f"{path.name} calls {func.id}"
             if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-                assert not (func.value.id == "os" and func.attr in {"system", "popen", "startfile"})
+                assert not (func.value.id == "os" and func.attr in {"system", "popen", "startfile", "fork", "forkpty",
+                                                                    "remove", "unlink"})
                 assert not (func.value.id == "os" and func.attr.startswith(("exec", "spawn")))
         if isinstance(node, ast.ImportFrom) and node.module == "typing":
             assert not {a.name for a in node.names} & FORBIDDEN_TYPING

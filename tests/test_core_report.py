@@ -121,9 +121,9 @@ def test_export_and_summary():
     md = fixture_md()
     counter = md.find("Counter")
     bindings = [Binding(0x1000, "Counter", "slot", "setValue", "medium", "case 5", counter.moc.methods[5])]
-    data = metadata_export(md, bindings=bindings, edges=[ConnectEdge("string", 1, 2, "a", "b")], tool_version="1.0.0")
+    data = metadata_export(md, bindings=bindings, edges=[ConnectEdge("string", 1, 2, "a", "b")], tool_version="1.0.1")
     text = json.dumps(data)
-    assert json.loads(text)["version"] == "1.0.0" and len(data["classes"]) == 6
+    assert json.loads(text)["version"] == "1.0.1" and len(data["classes"]) == 6
     exported = next(c for c in data["classes"] if c["name"] == "Counter")
     assert exported["superclass"] == {"name": "QObject", "kind": "external", "address": exported["superclass"]["address"],
                                       "via": "getter, import slot"}
@@ -135,6 +135,56 @@ def test_export_and_summary():
     summary = metadata_summary(md)
     assert summary["classes"] == 6 and summary["revisions"] == [13] and summary["externals"] == ["QObject"]
     assert summary["layouts"] == ["qt6-indirect"] and [counter.address, "Counter"] in summary["meta_objects"]
+
+
+def test_declarations_visit_each_binding_once(monkeypatch):
+    builder = ImageBuilder()
+    for number in range(300):
+        builder.add_class(FClass(f"C{number}", slots=[FMethod("s")], properties=[FProperty("p", "int")]), 12)
+    md = analyze_image(builder.image())
+    assert len(md.classes) == 300
+    bindings = []
+    for cls in md.classes:
+        prop, slot = cls.moc.properties[0], cls.moc.methods[0]
+        bindings.append(Binding(0x100000 + len(bindings), cls.name, "READ accessor", f"get{cls.name}", "medium",
+                                "case 0", None, prop))
+        bindings.append(Binding(0x100000 + len(bindings), cls.name, "WRITE accessor", f"put{cls.name}", "medium",
+                                "case 0", None, prop))
+        for _ in range(8):
+            bindings.append(Binding(0x100000 + len(bindings), cls.name, "slot", "s", "medium", "case 0", slot))
+    assert len(bindings) == 3000
+    expected = {cls.name: class_declaration(cls, bindings) for cls in md.classes}  # every binding, as before
+    visits = []
+    original = report._accessors
+
+    def counting(items, cls):
+        items = list(items)
+        visits.append(len(items))
+        return original(items, cls)
+
+    monkeypatch.setattr(report, "_accessors", counting)
+    text = declarations_text(md, bindings)
+    assert sum(visits) <= len(bindings) + 8  # was classes x bindings
+    assert all(expected[cls.name] in text for cls in md.classes)
+    assert "Q_PROPERTY(int p READ getC7 WRITE putC7)" in expected["C7"]
+    visits.clear()
+    markdown = metadata_markdown(md, "R", bindings=bindings)
+    plain = metadata_plaintext(md, "R", bindings=bindings)
+    assert sum(visits) <= 2 * len(bindings) + 8
+    assert all(expected[cls.name] in markdown and expected[cls.name] in plain for cls in md.classes)
+    assert markdown.count("| Named functions | 10 |") == 300
+
+
+def test_deep_hierarchies_say_where_they_are_cut():
+    builder = ImageBuilder()
+    placed = [builder.add_class(FClass(f"D{i}", slots=[FMethod("s")]), 12) for i in range(100)]
+    for i in range(len(placed) - 1):  # D0 derives from D1, ...: a chain 100 classes deep
+        builder.set_pointer(placed[i].record, placed[i + 1].record)
+    md = analyze_image(builder.image())
+    assert len(md.classes) == 100
+    for text in (metadata_markdown(md, "chain"), metadata_plaintext(md, "chain")):
+        assert text.count("(deeper subclasses omitted)") == 1
+        assert "- D35" in text and "- D34\n" not in text
 
 
 def test_qt5_declarations():

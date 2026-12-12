@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple, TypeVar
 
 from . import constants as C
+from .budget import WorkBudget
 from .errors import ParseError
 from .memory import MemoryImage
 from .moc import MocData, parse_moc_data, read_header
@@ -197,7 +198,8 @@ def _cached(cache: Optional[ParseCache], key: tuple, compute: Callable[[], _T]) 
 
 
 def parse_meta_object(image: MemoryImage, address: int, layout: Layout, *, strict: bool = True,
-                      allow_newer: bool = False, cache: Optional[ParseCache] = None) -> ParsedMetaObject:
+                      allow_newer: bool = False, cache: Optional[ParseCache] = None,
+                      budget: Optional[WorkBudget] = None) -> ParsedMetaObject:
     """Read and validate the meta object at ``address`` in ``layout``.
 
     ``strict`` (used when searching) also requires what every moc version
@@ -208,7 +210,8 @@ def parse_meta_object(image: MemoryImage, address: int, layout: Layout, *, stric
     ``cache`` (a dict the caller keeps for one image) remembers the decoded
     string tables and data arrays, so records that share them (the layouts
     tried at one slot, or many records pointing at one array) decode them
-    once.
+    once.  ``budget`` (one per analysis) is charged the work of every table
+    actually decoded (see :class:`budget.WorkBudget`).
     """
     record = read_record(image, address, layout)
     if not image.is_mapped(record.data, 4 * C.HEADER_SIZE):
@@ -234,9 +237,10 @@ def parse_meta_object(image: MemoryImage, address: int, layout: Layout, *, stric
             _code_pointer(image, record.super_getter, "superclass getter", address)
     kind = layout.string_kind
     strings = _cached(cache, ("strings", record.stringdata, kind),
-                      lambda: read_strings(image, record.stringdata, kind))
+                      lambda: read_strings(image, record.stringdata, kind, budget=budget))
     moc = _cached(cache, ("moc", record.data, record.stringdata, kind, strict, allow_newer),
-                  lambda: parse_moc_data(image, record.data, strings, strict=strict, allow_newer=allow_newer))
+                  lambda: parse_moc_data(image, record.data, strings, strict=strict, allow_newer=allow_newer,
+                                         budget=budget))
     if strict and not _CLASS_NAME.fullmatch(moc.class_name):
         raise ParseError(f"class name {moc.class_name!r} is not a C++ name", address)
     return ParsedMetaObject(record, strings, moc)

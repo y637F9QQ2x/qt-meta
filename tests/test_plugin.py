@@ -282,6 +282,24 @@ def test_automatic_run(monkeypatch):
     assert any("automatic run failed" in t for _l, t, _g in bn.LOG)
 
 
+def test_automatic_run_skips_views_recovered_by_the_first_release():
+    bn.Settings().set_bool("qt_meta.autoRun", True)
+    view, where = qt_view()
+    view.store_metadata(adapter.LEGACY_KEY, {"classes": 1})
+    plugin._on_initial_analysis(view)
+    assert view.get_symbol_at(where["counter"].record) is None
+
+
+def test_undo_steps_per_command():
+    """Each stage of a command is one undo step, as the README and plugin.json say."""
+    view, _where = qt_view()
+    assert plugin.recover_all(view).completed and view.undo_groups == 3  # tables, methods, connections
+    view, _where = qt_view()
+    assert plugin.name_methods(view).completed and view.undo_groups == 2  # qt_static_metacall, then methods
+    view, _where = qt_view()
+    assert plugin.label_meta_objects(view).completed and view.undo_groups == 1
+
+
 def test_register_once():
     plugin.register()
     count = len(bn.PluginCommand.registered)

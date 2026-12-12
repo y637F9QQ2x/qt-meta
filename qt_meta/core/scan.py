@@ -99,15 +99,19 @@ def find_pointer_slots(image: MemoryImage, targets: Iterable[int], ranges: Optio
                        *, should_cancel: Cancelled = None) -> List[Tuple[int, int]]:
     """``(slot address, value)`` of every pointer-aligned slot in the data regions whose value is in ``targets``.
 
-    Only non-executable regions are searched, unless no region is marked
-    executable at all (memory without permissions).
+    Code regions (executable and not writable) are skipped.  A
+    read-write-execute region holds data too and is searched, as is all
+    memory when no region is marked as code (memory without permissions, or
+    a binary whose only segment is read-write-execute).
     """
     wanted: Set[int] = set(targets)
     if not wanted:
         return []
-    executable = False if any(r.executable for r in image.regions) else None
+    code_only = [r for r in image.regions if r.executable and not r.writable]
     hits: List[Tuple[int, int]] = []
-    for region, lo, hi in image.ranges_in(ranges, executable=executable):
+    for region, lo, hi in image.ranges_in(ranges):
+        if code_only and region.executable and not region.writable:
+            continue
         _check(should_cancel)
         for index, (address, value) in enumerate(image.aligned_values(region, lo, hi)):
             if value in wanted:

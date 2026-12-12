@@ -1,8 +1,9 @@
 // Fixture classes for the Qt Metadata Recovery tests.
 //
-// tests/fixtures/build.sh runs each Qt version's moc on this header, compiles the
-// result for several targets and reduces the binaries to the byte fixtures in
-// tests/data/ (see tests/data/PROVENANCE.md).  The classes cover what the parser
+// tests/synthfixtures.py generates the test suite's byte fixtures from these
+// classes (as each Qt version's moc output describes them); the optional
+// tests/fixtures/build.sh compiles this program with real Qt versions for a local
+// cross-check (see tests/fixtures/PROVENANCE.md).  The classes cover what the parser
 // has to decode: signals (one with a private-signal tag), slots of every access
 // level, invokable methods (const, cloned by a default argument, revisioned,
 // with unresolved parameter types), an invokable constructor, properties with

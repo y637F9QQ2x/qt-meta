@@ -37,6 +37,23 @@ def test_not_meta_names(name):
     assert meta_class_from_symbol(name) is None
 
 
+@pytest.mark.parametrize("name", ["_ZN²staticMetaObject", "_ZN1²QObject16staticMetaObjectE",
+                                  "_ZN³16staticMetaObjectE", "_ZN7QObject①staticMetaObjectE",
+                                  "_ZN٣7QObject16staticMetaObjectE"])
+def test_non_ascii_digits_are_not_lengths(name):
+    # str.isdigit() accepts these, but int() rejects superscripts and circled digits: they used to raise
+    assert meta_class_from_symbol(name) is None
+
+
+@pytest.mark.parametrize("digit", ["²", "³", "①", "٣"])
+def test_non_ascii_digits_are_not_msvc_back_references(digit):
+    # only 0-9 are back-references; any other character is read as (part of) a name, never through int()
+    name = f"?staticMetaObject@{digit}@@2UQMetaObject@@B"
+    assert meta_class_from_symbol(name) == MetaSymbol(digit, False)
+    assert meta_class_from_symbol(f"?staticMetaObject@Foo@{digit}@@2UQMetaObject@@B") == \
+        MetaSymbol(f"{digit}::Foo", False)
+
+
 def test_other_names():
     assert is_activate_symbol("_ZN11QMetaObject8activateEP7QObjectPKS_iPPv")
     assert is_activate_symbol("?activate@QMetaObject@@SAXPEAVQObject@@PEBU1@HPEAPEAX@Z")

@@ -90,6 +90,24 @@ def test_image_from_view():
     assert [(r.start, r.data, r.writable) for r in adapter.image_from_view(flat).regions] == [(0x10, b"xy", True)]
 
 
+def test_image_from_view_reads_only_file_backed_bytes():
+    rw = bn.SegmentFlag.SegmentReadable | bn.SegmentFlag.SegmentWritable
+    view = bn.BinaryView(b"\x01" * 0x10020, start=0x1000,
+                         segments=[bn.Segment(0x1000, 0x10000, rw, data_length=0x100),
+                                   bn.Segment(0x11000, 0x20, rw, data_length=0)])
+    requested = []
+    original = view.read
+
+    def recording(addr, length):
+        requested.append(length)
+        return original(addr, length)
+
+    view.read = recording
+    image = adapter.image_from_view(view)
+    assert requested and max(requested) <= 0x100
+    assert [(r.start, len(r.data), r.writable) for r in image.regions] == [(0x1000, 0x100, True)]
+
+
 def test_scan_ranges_without_sections():
     assert adapter.scan_ranges(bn.BinaryView(b"")) is None
     view = bn.BinaryView(b"", sections=[bn.Section(".text", 0, 4, bn.SectionSemantics.ReadOnlyCodeSectionSemantics)])
@@ -161,6 +179,41 @@ def test_apply_keeps_user_names_types_and_foreign_types():
     assert str(view.get_data_var_at(counter.address).type) == "struct QtMetaObject"
     assert str(view.get_data_var_at(counter.record.stringdata).type) == "uint8_t" and summary.data_vars_kept == 1
     assert view.query_metadata(adapter.METADATA_KEY)["types_defined"] == ["QtMetaObject"]
+
+
+def test_label_keeps_helper_types_defined_elsewhere():
+    fx = load("qt693-elf-x86_64")
+    view = view_from_fixture(fx)
+    inputs, md = analyzed(view)
+    mine = bn.Type("struct", 4, "struct QByteArrayData")
+    qobject = bn.Type("struct", 16, "struct QObject")
+    view.define_user_type("QByteArrayData", mine)
+    view.define_user_type("QObject", qobject)
+    original = view.parse_types_from_string
+
+    def with_forward_declaration(text, *args, **kwargs):  # Binary Ninja may return the forward declaration
+        result = original(text, *args, **kwargs)
+        result.types[bn.QualifiedName("QObject")] = bn.Type("struct", 0, "struct QObject")
+        return result
+
+    view.parse_types_from_string = with_forward_declaration
+    label = adapter.ApplyOptions(name_methods=False, connect_refs=False)
+    summary = adapter.apply_metadata(view, md, label)
+    assert summary.errors == 0
+    assert view.get_type_by_name("QByteArrayData") is mine and view.get_type_by_name("QObject") is qobject
+    assert view.get_type_by_name("QtMocHeader") is not None and view.get_type_by_name("QMetaObject") is not None
+    assert any(t == "kept the existing type QByteArrayData" for _l, t, _g in bn.LOG)
+    helpers = view.query_metadata(adapter.METADATA_KEY)["helper_types"]
+    assert "QtMocHeader" in helpers and "QByteArrayData" not in helpers and "QObject" not in helpers
+    # the plugin's own types are redefined by a later run, without a "kept" message
+    clean = view_from_fixture(fx)
+    first = adapter.apply_metadata(clean, md, label)
+    logged = len(bn.LOG)
+    second = adapter.apply_metadata(clean, md, label)
+    assert second.types_defined == first.types_defined > 0
+    assert not any(t.startswith("kept the existing type") for _l, t, _g in bn.LOG[logged:])
+    assert {"QMetaObject", "QByteArrayData", "QtMocHeader"} <= \
+        set(clean.query_metadata(adapter.METADATA_KEY)["helper_types"])
 
 
 def test_apply_options_and_failures(monkeypatch):

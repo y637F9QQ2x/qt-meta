@@ -39,16 +39,11 @@ public Q_SLOTS:
 Qt programs dispatch most of their behaviour through the meta-object system: signals reach
 slots through `QMetaObject::activate`, and `qt_static_metacall` calls the slots by index.
 Without the class metadata a reverse engineer sees anonymous functions behind a switch and
-no link between a signal and its slots. Binary Ninja has no built-in support for this
-metadata. Others came first and showed how useful it is: Daniel Pistelli's
-[Qt Internals & Reversing](https://ntcore.com/files/qtrev.htm) described the meta-object
-data and shipped an IDA script for it in the Qt 4 days, and more recent tools recover it in
-other disassemblers: [QtREAnalyzer](https://github.com/diommsantos/QtREAnalyzer) for Ghidra,
-[QtRE](https://github.com/OSUSecLab/QtRE), a Ghidra headless analyzer that accompanies a USENIX
-Security 2023 paper on Qt binary analysis, and [QtMetaParser](https://github.com/fjqisba/QtMetaParser)
-for IDA. This extension brings the same kind of recovery to Binary Ninja; it finds the meta
-objects without RTTI or symbols and reads every moc output revision of Qt 5 and Qt 6 in all
-three executable formats.
+no link between a signal and its slots. Daniel Pistelli, and later the authors of
+QtREAnalyzer, QtRE and QtMetaParser, showed how much this metadata helps and how to read it
+(see [Prior art](#prior-art)). This extension is a modest, independent attempt to offer some
+of the same help inside Binary Ninja, following the public description of the moc output
+format.
 
 ## Installation
 
@@ -66,8 +61,10 @@ required.
 ## Usage
 
 All commands are under **Plugins > Qt Metadata Recovery** and in the command palette. The
-commands that read the whole view run in the background with Cancel, and the changes of a
-command are one undo step.
+commands that read the whole view run in the background with Cancel, and each stage of a
+command is one undo step: Label Meta Objects and Add Connection References are one step each,
+Name Methods is two (qt_static_metacall, then the methods), and Recover All is up to three
+(tables, methods, connections); cancelling keeps the stages already finished.
 
 | Command | What it does |
 | --- | --- |
@@ -173,22 +170,25 @@ the format decides the layout, and a binary of unknown format is decided by the 
 
 Under **Settings > Qt Metadata Recovery**:
 
-| Setting | Default | Effect |
-| --- | --- | --- |
-| Name meta objects and tables | on | Names the meta objects, string tables and data arrays. |
-| Type meta objects and tables | on | Defines `QMetaObject` (or `QtMetaObject` when a `QMetaObject` type from elsewhere exists) and the `QtMoc*` table structs, and applies them; the data array is cut into typed tables. |
-| Comment meta objects | on | Comments each meta object with its class, base class and member counts. |
-| Name methods | on | Names `qt_static_metacall` and the functions it dispatches to, and the signal functions. |
-| Type methods | on | Gives those functions prototypes where the parameter passing is unambiguous. |
-| Connection references | on | Comments connect calls and emits and adds the signal-to-slot references. |
-| Show report | on | Shows the Markdown report after recovery. |
-| Maximum classes | 50000 | Stops after this many meta objects. |
-| Run automatically | off | Runs Recover All when the initial analysis of a new binary finishes (binaries without Qt metadata and binaries recovered before are left alone). |
+| Setting | Key | Default | Effect |
+| --- | --- | --- | --- |
+| Name meta objects and tables | `qt_meta.labelTables` | on | Names the meta objects, string tables and data arrays. |
+| Type meta objects and tables | `qt_meta.typeTables` | on | Defines `QMetaObject` (or `QtMetaObject` when a `QMetaObject` type from elsewhere exists) and the `QtMoc*` table structs, and applies them; the data array is cut into typed tables. Other types of the same names that this extension did not define are kept. |
+| Comment meta objects | `qt_meta.commentClasses` | on | Comments each meta object with its class, base class and member counts. |
+| Name methods | `qt_meta.nameMethods` | on | Names `qt_static_metacall` and the functions it dispatches to, and the signal functions. |
+| Type methods | `qt_meta.typeMethods` | on | Gives those functions prototypes where the parameter passing is unambiguous. |
+| Connection references | `qt_meta.connectRefs` | on | Comments connect calls and emits and adds the signal-to-slot references. |
+| Show report | `qt_meta.showReport` | on | Shows the Markdown report after recovery. |
+| Maximum classes | `qt_meta.maxClasses` | 50000 | Stops after this many meta objects. |
+| Run automatically | `qt_meta.autoRun` | off | Runs Recover All when the initial analysis of a new binary finishes (binaries without Qt metadata and binaries recovered before are left alone). |
 
 ## Limitations
 
 * Dynamic meta objects (built at run time with `QMetaObjectBuilder`, as QML does) are not in
   the file and are not recovered.
+* One analysis decodes at most 16 MiB of data arrays and about four million strings, far
+  more than real Qt applications carry; past that it keeps what it found and says so in the
+  report's warnings.
 * Property accessor names are not stored in the metadata. Show Class Declarations uses the
   names it found in `qt_static_metacall`, `setX` when the `StdCppSet` flag guarantees it,
   and the Qt naming convention otherwise; default argument values are shown as `= {}`.
@@ -204,8 +204,9 @@ Under **Settings > Qt Metadata Recovery**:
 The parsers live in `qt_meta/core/` and use only the Python standard library: the memory
 model (`memory`), the string tables (`strings`), the data arrays (`moc`), the meta-object
 records (`metaobject`), symbol names (`symbols`), getter decoding (`getters`), the search
-(`scan`, `recover`), link resolution (`resolve`), connections (`connect`), method binding and
-prototypes (`metacall`), C declarations (`cgen`) and reports (`report`).
+(`scan`, `recover`) and the work budget it shares across every candidate (`budget`), link
+resolution (`resolve`), connections (`connect`), method binding and prototypes (`metacall`),
+C declarations (`cgen`) and reports (`report`).
 `qt_meta/bn_adapter.py` turns a view into core inputs, collects the IL evidence and applies
 the results; `qt_meta/plugin.py` registers the commands and settings.
 
@@ -221,31 +222,55 @@ compares the fake's signatures, attributes, enum values and HLIL operand names, 
 API name and method the plugin uses, with the Python sources of an installed Binary Ninja
 (set `BN_PYTHON_API` to a specific installation); it is skipped where none is found.
 
-`tests/data/` holds real moc output: the test program in `tests/fixtures/` compiled with
-Qt 5.15, 6.2, 6.5, 6.8, 6.9 and 6.12 for x86-64, x86, AArch64 and s390x Linux and for 64-
-and 32-bit Windows, reduced to the mapped data (see `tests/data/PROVENANCE.md`). Synthetic
-data arrays for every revision come from an independent moc emulator (`tests/mocgen.py`),
-which also feeds the seeded fuzz tests and the Mach-O layout tests (tables and C strings in
-sections of the executable `__TEXT` segment). Set `QT_META_REAL_BINARIES` to a directory of Qt
-binaries (or `os.pathsep`-separated files) to check that every exported `staticMetaObject`
-is found. The core keeps more than 90% line and branch coverage.
+All test data is synthetic and generated by the tests themselves; the repository holds no
+compiled binaries and no third-party data (see `tests/fixtures/PROVENANCE.md`).
+`tests/synthfixtures.py` lays the classes of the test program in `tests/fixtures/` out the
+way moc output revisions 8, 10, 11, 12 and 13 (Qt 5.15, 6.2, 6.5, 6.8, 6.9 and 6.12)
+and a linker would, for x86-64, x86, AArch64 and s390x Linux and for 64- and 32-bit
+Windows. The string tables and data arrays for every revision come from an independent moc
+emulator (`tests/mocgen.py`), which also feeds the seeded fuzz tests and the Mach-O layout
+tests (tables and C strings in sections of the executable `__TEXT` segment). The core keeps
+more than 90% line and branch coverage.
+
+Opt-in environment variables of the tests:
+
+| Variable | Effect |
+| --- | --- |
+| `QT_META_FIXTURES` | A directory of fixtures built locally from real moc output with `tests/fixtures/build.sh` (outside the repository, never committed): runs every fixture test on them too. Skipped when unset. |
+| `QT_META_REAL_BINARIES` | A directory of Qt binaries (or `os.pathsep`-separated files): checks that every exported `staticMetaObject` is found. Skipped when unset. |
+| `BN_PYTHON_API` | The directory that contains `binaryninja/` of a Binary Ninja installation, for `tests/test_api_conformance.py`; without it the usual installation folders are tried. |
 
 ## Prior art
 
-* [Qt Internals & Reversing](https://ntcore.com/files/qtrev.htm) by Daniel Pistelli (2008),
-  an article on the meta-object data of Qt 4 with an IDAPython script that displays it.
-* [QtREAnalyzer](https://github.com/diommsantos/QtREAnalyzer), a Ghidra extension to
-  reverse-engineer Qt binaries.
-* [QtRE](https://github.com/OSUSecLab/QtRE) (Apache-2.0), a Ghidra headless analyzer for Qt
-  binaries, from "Egg Hunt in Tesla Infotainment: A First Look at Reverse Engineering of Qt
-  Binaries" (USENIX Security 2023).
-* [QtMetaParser](https://github.com/fjqisba/QtMetaParser) (MIT), an IDA plugin that parses Qt
-  metadata.
+Reading Qt's meta-object data is not a new idea. This extension owes a great deal to the
+people who explored it first and shared their work openly, and it is grateful to them:
 
-This extension is an independent implementation: no code of these projects is included.
+* Daniel Pistelli, whose article [Qt Internals & Reversing](https://ntcore.com/files/qtrev.htm)
+  (written for Qt 4.4, around 2008; no license stated) explained the meta-object data and
+  shared an IDAPython script that displays it.
+* diommsantos, the author of [QtREAnalyzer](https://github.com/diommsantos/QtREAnalyzer)
+  (no license stated), a Ghidra extension to reverse-engineer Qt binaries.
+* Haohuang Wen and Zhiqiang Lin of OSUSecLab, the authors of
+  [QtRE](https://github.com/OSUSecLab/QtRE) (Apache-2.0), a Ghidra headless analyzer for Qt
+  binaries that accompanies their USENIX Security 2023 paper "Egg Hunt in Tesla Infotainment:
+  A First Look at Reverse Engineering of Qt Binaries".
+* fjqisba, the author of [QtMetaParser](https://github.com/fjqisba/QtMetaParser) (MIT), an IDA
+  plugin that parses Qt metadata.
+
+These authors did the groundwork; this extension is only a modest, partial helper that
+brings part of the same idea to Binary Ninja users, and it covers just the moc metadata
+described above. It is an independent implementation. No code from these projects is used;
+this implementation follows the public Qt moc output format documentation (the qtbase
+headers `qtmocconstants.h`, `qmetaobject_p.h`, `qobjectdefs.h` and `qmetatype.h`). This
+extension is not affiliated with or endorsed by The Qt Company or by the authors of these
+tools.
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The struct layouts and constants come from the public qtbase
-headers (`qtmocconstants.h`, `qmetaobject_p.h`, `qobjectdefs.h`, `qmetatype.h`); no Qt code
-is included.
+The struct layouts and constants follow the public qtbase headers (`qtmocconstants.h`,
+`qmetaobject_p.h`, `qobjectdefs.h`, `qmetatype.h`); no Qt code is included. The tests use
+only synthetic data that the test suite generates itself (see
+`tests/fixtures/PROVENANCE.md`); no Qt binaries or other third-party data are included. Qt
+is a registered trademark of The Qt Company Ltd. and its subsidiaries.
+
+MIT, see [LICENSE](LICENSE).

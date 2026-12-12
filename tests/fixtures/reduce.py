@@ -1,4 +1,8 @@
-"""Reduce a fixture binary (ELF or PE) to the JSON byte fixture the tests load.
+"""Reduce a locally built fixture binary (ELF or PE) to a JSON byte fixture for the opt-in QT_META_FIXTURES check.
+
+Only build.sh runs this, for local checks against real moc output; the
+fixtures it writes stay outside the repository (see PROVENANCE.md in this
+folder), and the test suite's own fixtures come from tests/synthfixtures.py.
 
 The output keeps what a disassembler maps (every allocated section at its
 address), with the dynamic relocations applied the way a loader would: internal

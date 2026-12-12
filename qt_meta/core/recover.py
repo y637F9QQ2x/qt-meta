@@ -16,6 +16,12 @@ between meta objects:
 * superclass pointers, getter targets and related meta objects that lead to
   unparsed addresses inside the binary are followed.
 
+Every parse of one analysis shares a :class:`budget.WorkBudget`, so the total
+work stays bounded however many candidates a crafted binary holds, and
+cancellation is checked before each attempt.  Code means executable memory
+that is not writable: data in a read-write-execute segment is searched like
+other data.
+
 A record the search reached through more than one layout is decided by the
 evidence (a superclass "pointer" into code is a Windows getter) and then by
 the layout most other classes of the binary use.
@@ -27,6 +33,7 @@ from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from . import constants as C
+from .budget import WorkBudget
 from .errors import AnalysisCancelled, ParseError
 from .getters import DIRECT, decode_getter
 from .memory import MemoryImage
@@ -45,6 +52,8 @@ ALL_LAYOUTS: Tuple[Layout, ...] = (Layout.QT5, Layout.QT6, Layout.QT6_INDIRECT)
 #: or two, because the header search finds nearly every class; the cap keeps a crafted chain of
 #: classes reachable only through subclass links from forcing one scan per class.
 MAX_LINK_ROUNDS = 64
+BUDGET_NOTE = ("the analysis stopped decoding meta objects after its work budget was spent; later candidates "
+               "were not decoded")
 
 
 @dataclass(frozen=True)
@@ -61,6 +70,11 @@ class AnalysisOptions:
     allow_newer: bool = False
     max_classes: int = 50_000
     runtime_links: bool = False
+
+
+def _is_code(image: MemoryImage, addr: int) -> bool:
+    """``addr`` is code: executable and not writable (a read-write-execute segment holds data too)."""
+    return image.is_executable(addr) and not image.is_writable(addr)
 
 
 def layouts_for_format(view_type: str) -> Optional[Tuple[Layout, ...]]:
@@ -88,21 +102,27 @@ class _Search:
         self.rejected = 0
         self.cache: ParseCache = {}
         self.notes: List[str] = []
+        self.budget = WorkBudget()
+        self.budget_noted = False
 
     def check(self) -> None:
         if self.should_cancel is not None and self.should_cancel():
             raise AnalysisCancelled("analysis cancelled")
 
     def attempt(self, address: int, layouts: Sequence[Layout], how: str) -> None:
+        self.check()
         for layout in layouts:
             if layout not in self.allowed or (address, layout) in self.tried or address < 0:
                 continue
             self.tried.add((address, layout))
             try:
                 parsed = parse_meta_object(self.image, address, layout, allow_newer=self.options.allow_newer,
-                                           cache=self.cache)
+                                           cache=self.cache, budget=self.budget)
             except ParseError:
                 self.rejected += 1
+                if self.budget.spent is not None and not self.budget_noted:
+                    self.budget_noted = True
+                    self.notes.append(BUDGET_NOTE)
                 continue
             if parsed.record.data not in self.candidates:
                 self.order.append(parsed.record.data)
@@ -114,7 +134,7 @@ class _Search:
         value = 0
         if record.layout is Layout.QT6_INDIRECT and record.super_getter:
             value += 4
-        if record.layout is Layout.QT6 and record.superdata and self.image.is_executable(record.superdata):
+        if record.layout is Layout.QT6 and record.superdata and _is_code(self.image, record.superdata):
             value -= 4
         if self.symbols.meta_class_at(record.address) is not None:
             value += 2
@@ -205,7 +225,7 @@ class _Search:
                         targets.append((found.address, "related getter"))
             for target, how in targets:
                 if target in chosen or not self.image.is_mapped(target, self.image.ptrsize) or \
-                        self.image.is_executable(target):
+                        _is_code(self.image, target):
                     continue
                 before = len(self.order)
                 self.attempt(target, family, how)
@@ -219,7 +239,7 @@ def analyze_image(image: MemoryImage, *, symbols: Optional[SymbolTable] = None,
     """Every meta object of ``image``, with superclasses and related meta objects resolved.
 
     ``scan_ranges`` limits the header search (the adapter passes the data
-    sections); the pointer search always covers every non-executable region.
+    sections); the pointer search always covers every region that is not code.
     ``arch`` (``x86_64``, ``x86``, ``aarch64``) selects the getter decoder.
     Raises :class:`AnalysisCancelled` when ``should_cancel`` returns true.
     """
@@ -251,7 +271,7 @@ def analyze_image(image: MemoryImage, *, symbols: Optional[SymbolTable] = None,
             search.attempt(slot, ALL_LAYOUTS, "superclass symbol")
     for meta, symbol in meta_symbols:
         if not meta.getter and symbol.kind in (DATA, FUNCTION) and image.is_mapped(symbol.address, ptr) and \
-                not image.is_executable(symbol.address):
+                not _is_code(image, symbol.address):
             search.attempt(symbol.address, ALL_LAYOUTS, "symbol")
     chosen = search.choose()
     if options.follow_links:
