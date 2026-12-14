@@ -418,7 +418,7 @@ class RecoverTask(_Task):
                     edges, unpaired = find_connections(self, analysis, functions)
                     analysis.edges, analysis.connections_done = edges, True
                     adapter.apply_connections(self.bv, edges, notes, functions, analysis.signal_sites, summary,
-                                              string_only=unpaired)
+                                              string_only=unpaired, cancelled=self._cancelled)
             applied = summary.rows()
             adapter.log("info", f"{name}: {len(md.classes)} Qt classes; " +
                         ", ".join(f"{label.split(' (')[0].lower()} {value}" for label, value in applied if value != "0"))

@@ -8,9 +8,9 @@ from qt_meta.core.metacall import Binding
 from qt_meta.core.model import QtMetadata
 from qt_meta.core.recover import AnalysisOptions, analyze_image
 from qt_meta.core import report
-from qt_meta.core.report import (COMMENT_PREFIX, class_comment, class_declaration, declarations_text,
-                                 merge_comment, metadata_export, metadata_markdown, metadata_plaintext,
-                                 metadata_summary, revision_text, strip_comment)
+from qt_meta.core.report import (COMMENT_PREFIX, REPORT_TRUNCATED, class_comment, class_declaration,
+                                 declarations_text, merge_comment, metadata_export, metadata_markdown,
+                                 metadata_plaintext, metadata_summary, revision_text, strip_comment)
 
 from mocgen import FClass, FMethod, FProperty, ImageBuilder
 from qtfixtures import load
@@ -121,9 +121,9 @@ def test_export_and_summary():
     md = fixture_md()
     counter = md.find("Counter")
     bindings = [Binding(0x1000, "Counter", "slot", "setValue", "medium", "case 5", counter.moc.methods[5])]
-    data = metadata_export(md, bindings=bindings, edges=[ConnectEdge("string", 1, 2, "a", "b")], tool_version="1.0.1")
+    data = metadata_export(md, bindings=bindings, edges=[ConnectEdge("string", 1, 2, "a", "b")], tool_version="1.0.2")
     text = json.dumps(data)
-    assert json.loads(text)["version"] == "1.0.1" and len(data["classes"]) == 6
+    assert json.loads(text)["version"] == "1.0.2" and len(data["classes"]) == 6
     exported = next(c for c in data["classes"] if c["name"] == "Counter")
     assert exported["superclass"] == {"name": "QObject", "kind": "external", "address": exported["superclass"]["address"],
                                       "via": "getter, import slot"}
@@ -135,6 +135,63 @@ def test_export_and_summary():
     summary = metadata_summary(md)
     assert summary["classes"] == 6 and summary["revisions"] == [13] and summary["externals"] == ["QObject"]
     assert summary["layouts"] == ["qt6-indirect"] and [counter.address, "Counter"] in summary["meta_objects"]
+
+
+def _before_the_cut(text: str) -> list:
+    """The lines of a capped report before its cut (the truncation markers and the blank line before them)."""
+    lines = text.split("\n")
+    for marker in ("// ... (truncated)", REPORT_TRUNCATED, f"// {REPORT_TRUNCATED}"):
+        if marker in lines:
+            lines = lines[:lines.index(marker)]
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines
+
+
+def test_reports_cut_at_any_size_are_prefixes_of_the_full_report(monkeypatch):
+    md = fixture_md()
+    md = QtMetadata(md.classes, md.ptrsize, md.big_endian, tuple(f"warning {n}" for n in range(40)))
+    counter = md.find("Counter")
+    bindings = [Binding(0x1000, "Counter", "slot", "setValue", "medium", "case 5", counter.moc.methods[5])]
+    sig = MethodRef("Counter", 0, "signal", "valueChanged(int)")
+    edges = [ConnectEdge("string", 1, 0x1000 + n, "SIGNAL(valueChanged(int))", "SLOT(show(int))", (sig,), ())
+             for n in range(30)]
+    renderers = (lambda: metadata_markdown(md, "R", bindings=bindings, edges=edges),
+                 lambda: metadata_plaintext(md, "R", bindings=bindings, edges=edges),
+                 lambda: declarations_text(md, bindings))
+    full = [render() for render in renderers]
+    assert not any(REPORT_TRUNCATED in text for text in full)
+    cuts = set()
+    for cap in list(range(0, 3000, 23)) + list(range(3000, max(len(t) for t in full) + 64, 211)):
+        monkeypatch.setattr(report, "MAX_REPORT_CHARS", cap)
+        for render, whole in zip(renderers, full):
+            text = render()
+            assert len(text) <= cap + 160
+            if REPORT_TRUNCATED not in text:
+                assert text == whole  # a report that fits is the report
+                continue
+            lines = _before_the_cut(text)
+            assert whole.split("\n")[:len(lines)] == lines
+            cuts.add((render, len(lines)))
+    assert len(cuts) > 100  # cut at many different places
+    # room for exactly the header and the first declaration: the cut falls before the blank line after it
+    end = full[2].index("\n\n// moc revision")
+    monkeypatch.setattr(report, "MAX_REPORT_CHARS", end + 1)
+    assert declarations_text(md, bindings) == full[2][:end] + f"\n\n// {REPORT_TRUNCATED}\n"
+
+
+def test_export_of_an_ambiguous_connection():
+    md = fixture_md()
+    refs = tuple(MethodRef(f"C{n}", 0, "signal", "ping()") for n in range(5))  # 5 of 5,000 candidates kept
+    one = MethodRef("Display", 0, "slot", "show(int)")
+    edges = [ConnectEdge("string", 1, 2, "SIGNAL(ping())", "SLOT(show(int))", refs, (one,), "", (), 5000, 1),
+             ConnectEdge("string", 3, 4, "SIGNAL(a())", "SLOT(b())", refs[:2], ())]  # built without counts
+    exported = metadata_export(md, edges=edges)["connections"]
+    assert exported[0]["signal_candidates"] == [f"C{n}::ping()" for n in range(5)]
+    assert (exported[0]["signal_candidate_count"], exported[0]["slot_candidate_count"]) == (5000, 1)
+    assert exported[0]["slot_candidates"] == ["Display::show(int)"]
+    assert (exported[1]["signal_candidate_count"], exported[1]["slot_candidate_count"]) == (2, 0)
+    assert "SIGNAL(ping()) (ambiguous: 5000 classes) -> Display::show(int)" in metadata_markdown(md, "R", edges=edges)
 
 
 def test_declarations_visit_each_binding_once(monkeypatch):

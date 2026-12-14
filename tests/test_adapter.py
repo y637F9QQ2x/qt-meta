@@ -527,6 +527,42 @@ def test_apply_connections():
     assert failing.errors == 1
 
 
+def test_apply_connections_skips_references_for_ambiguous_edges():
+    view, builder, counter, display, activate, signal_string, slot_string, code = synthetic_view()
+    for address in code[:2]:
+        view.add_fake_function(address)
+    refs = tuple(MethodRef(f"C{n}", 0, "signal", "a()") for n in range(5))  # 5 of 5,000 candidates kept
+    functions = {(ref.class_name, 0): code[1] for ref in refs}  # every kept candidate has a function
+    edge = ConnectEdge("string", code[0], code[0] + 4, "SIGNAL(a())", "SLOT(a())", refs, refs, "", (), 5000, 5000)
+    summary = adapter.ApplySummary()
+    adapter.apply_connections(view, [edge], [], functions, {}, summary)
+    site = view.get_function_at(code[0])
+    assert summary.code_refs == 0 and site.code_refs_added == []
+    assert "ambiguous: 5000 classes" in site.comments[code[0] + 4] and summary.comments == 1
+    few = ConnectEdge("string", code[0], code[0] + 8, "SIGNAL(a())", "SLOT(a())", refs[:2], refs[:1], "", (), 2, 1)
+    adapter.apply_connections(view, [few], [], functions, {}, summary)
+    assert summary.code_refs == 3  # up to MAX_CANDIDATES per side the candidates are still referenced
+
+
+def test_apply_connections_can_be_cancelled():
+    view, builder, counter, display, activate, signal_string, slot_string, code = synthetic_view()
+    view.add_fake_function(code[0])
+    edges = [ConnectEdge("string", code[0], code[0] + 4 * i, "SIGNAL(a())", "SLOT(b())") for i in range(600)]
+    polls = []
+
+    def cancelled():
+        polls.append(1)
+        return len(polls) > 2  # cancelled at the third poll (every 256 edges)
+
+    summary = adapter.ApplySummary()
+    with pytest.raises(AnalysisCancelled):
+        adapter.apply_connections(view, edges, [], {}, {}, summary, cancelled=cancelled)
+    assert len(polls) == 3 and view.reverted == 1  # the undo group is reverted
+    assert view.get_function_at(code[0]).comments == {}
+    adapter.apply_connections(view, edges[:3], [], {}, {}, summary, cancelled=lambda: False)
+    assert len(view.get_function_at(code[0]).comments) == 3
+
+
 def test_remove_comments():
     view, builder, counter, display, activate, _s, _t, code = synthetic_view()
     func = view.add_fake_function(code[0])

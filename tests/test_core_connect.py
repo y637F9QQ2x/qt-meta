@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import random
+
 import pytest
 
-from qt_meta.core.connect import (AddressUse, ConnectEdge, MethodIndex, MethodRef, StringUse, pair_address_uses,
-                                  pair_string_uses)
+from qt_meta.core.connect import (MAX_CANDIDATES, AddressUse, ConnectEdge, MethodIndex, MethodRef, StringUse,
+                                  pair_address_uses, pair_string_uses)
 from qt_meta.core.errors import AnalysisCancelled
 from qt_meta.core.memory import MemoryImage, Region
 from qt_meta.core.recover import analyze_image
@@ -104,6 +106,67 @@ def test_method_index():
     assert [r.label for r in index.lookup("add(int)", "0")] == ["Counter::add(int)"]
     assert index.lookup("missing()", "2") == ()
     assert len(index.lookup("ping()", "2")) == 5
+
+
+def test_lookup_counted():
+    index = MethodIndex(classes())
+    refs, count = index.lookup_counted("ping()", "2")
+    assert len(refs) == 5 and count == 5 and index.lookup("ping()", "2") == refs
+    builder = ImageBuilder()
+    for name in "ABCDEFG":
+        builder.add_class(FClass(name, signals=[FMethod("ping")]), 12)
+    seven = MethodIndex(analyze_image(builder.image()).classes)
+    refs, count = seven.lookup_counted("ping()", "2")
+    assert [r.class_name for r in refs] == list("ABCDE") and count == 7  # MAX_CANDIDATES + 1 kept, all counted
+    assert seven.lookup("ping()", "2") == refs and len(seven.by_key["ping()"]) == 7
+    shown, count = index.lookup_counted("shown(int)", "1")  # a SLOT() may name a signal
+    assert [(r.label, r.kind) for r in shown] == [("Display::shown(int)", "signal")] and count == 1
+    assert index.lookup_counted("missing()", "0") == ((), 0)
+    edge = ConnectEdge("string", 1, 2, "SIGNAL(ping())", "SLOT(x())", refs, (), "", (), count + 6)
+    assert edge.describe() == "connect: SIGNAL(ping()) (ambiguous: 7 classes) -> SLOT(x()) (not in a recovered class)"
+    assert edge.signal_total == 7 and edge.slot_total == 0 and edge.signal is None
+
+
+def _lookup_oracle(index: MethodIndex, signature: str, code: str):
+    """Every method ``signature`` names for ``code`` (the unbounded rule, from ``by_key``)."""
+    refs = index.by_key.get(signature_key(signature), [])
+    for kind in {"2": ("signal",), "1": ("slot", "method", "signal"), "0": ("method", "slot", "signal")}[code]:
+        found = [ref for ref in refs if ref.kind == kind]
+        if found:
+            return found
+    return []
+
+
+def test_random_string_uses_keep_edges_small():
+    rng = random.Random(6363)
+    pool = [f"m{n}" for n in range(6)]
+    builder = ImageBuilder()
+    for number in range(300):  # each name is declared by up to a few hundred classes, as signal, slot or method
+        names = rng.sample(pool, 3)
+        builder.add_class(FClass(f"K{number}", signals=[FMethod(names[0])], slots=[FMethod(names[1])],
+                                 methods=[FMethod(names[2])]), 12)
+    md = analyze_image(builder.image())
+    assert len(md.classes) == 300
+    index = MethodIndex(md.classes)
+    strings = [parse_signal_slot(f"{code}{name}()".encode(), 0x9000 + 0x10 * k)
+               for k, (code, name) in enumerate((c, n) for c in "012" for n in pool + ["missing"])]
+    for string in strings:
+        refs, count = index.lookup_counted(string.signature, string.code)
+        oracle = _lookup_oracle(index, string.signature, string.code)
+        assert list(refs) == oracle[:MAX_CANDIDATES + 1] and count == len(oracle)
+    largest = 0
+    for _ in range(2000):
+        uses = [StringUse(rng.choice([0x100, 0x200]), rng.randrange(0, 600, 2), rng.choice(strings),
+                          rng.choice([None, None, 0x5000]), rng.choice([None, 1, 3]))
+                for _ in range(rng.randint(0, 12))]
+        edges, unpaired = pair_string_uses(uses, index, sender_first=rng.random() < 0.5)
+        assert 2 * len(edges) + len(unpaired) == len(uses)
+        for edge in edges:
+            for refs, count in ((edge.signals, edge.signal_count), (edge.slots, edge.slot_count)):
+                assert len(refs) <= MAX_CANDIDATES + 1 and count >= len(refs)
+                largest = max(largest, count)
+            assert isinstance(edge.describe(), str)
+    assert largest > 50  # the signatures really are ambiguous
 
 
 def use(function, site, raw, address):

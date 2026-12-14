@@ -10,12 +10,14 @@ from qt_meta import bn_adapter as adapter
 from qt_meta import plugin
 from qt_meta.core import constants as C
 from qt_meta.core.connect import MethodIndex, pair_string_uses
-from qt_meta.core.metacall import DispatchCase, bind_dispatch, method_prototype
+from qt_meta.core.metacall import Binding, DispatchCase, bind_dispatch, method_prototype
+from qt_meta.core.model import MAX_NAME_CHARS, MAX_TEXT_CHARS
 from qt_meta.core.recover import analyze_image
 from qt_meta.core.symbols import Symbol, SymbolTable
 
 from bnviews import (Op, block, call, const, const_ptr, eq, if_, metacall_function, node, switch, synthetic_view, var,
-                     view_from_fixture)
+                     view_from_fixture, view_from_image)
+from mocgen import FClass, FMethod, FProperty, ImageBuilder
 from qtfixtures import load
 
 
@@ -281,6 +283,41 @@ def test_unreadable_state_counts_as_empty():
     assert adapter._load_state(view) == {"types_defined": [], "helper_types": [], "layouts": [], "externals": [],
                                          "revisions": [], "meta_objects": []}
     assert any("ignored the stored state" in t for _l, t, _g in bn.LOG)
+
+
+def test_long_class_names_are_not_symbols_and_comments_stay_short():
+    builder = ImageBuilder(base=0x100000)  # room in .rodata for a 1 MiB class name
+    builder.data_base = builder.rodata_base + 0x400000
+    builder.text_base = builder.rodata_base + 0x500000
+    long_name = "A" * (1 << 20)
+    builder.add_class(FClass(long_name, slots=[FMethod("s")], constructors=[FMethod("", "", [("int", "x")])],
+                             properties=[FProperty("p" * 5000, "int")]), 12)
+    builder.add_class(FClass("Short", slots=[FMethod("s")]), 12)
+    ctor_at, slot_at, read_at = (builder.code(b"\x55\xc3") for _ in range(3))
+    view = view_from_image(builder.image(), builder.symbols)
+    inputs, md = _analyzed(view)
+    cls, short = md.find(long_name), md.find("Short")
+    assert cls is not None and short is not None
+    options = plugin.Options().apply_options("all")
+    summary = adapter.apply_metadata(view, md, options)
+    assert summary.errors == 0
+    prop = cls.moc.properties[0]
+    bindings = {ctor_at: Binding(ctor_at, cls.name, "constructor", cls.short_name, "medium",
+                                 "qt_static_metacall CreateInstance case 0", cls.moc.constructors[0]),
+                read_at: Binding(read_at, "Short", "READ accessor", prop.name, "medium", "case 0", None, prop),
+                slot_at: Binding(slot_at, "Short", "slot", "s", "medium", "case 0", short.moc.methods[0])}
+    adapter.apply_bindings(view, md, bindings, options, summary)
+    names = [symbol.name for symbol in view.get_symbols()]
+    assert names and all(len(name) <= MAX_NAME_CHARS + 64 for name in names)
+    # the real names are applied as before
+    assert {"Short::staticMetaObject", "qt_meta_stringdata_Short", "qt_meta_data_Short", "Short::s"} <= set(names)
+    comments = list(view.comments.values()) + [text for func in view.functions for text in func.comments.values()]
+    assert comments and all(len(text) <= 2 * MAX_NAME_CHARS + 256 for text in view.comments.values())
+    assert all(len(text) <= MAX_TEXT_CHARS + 64 for func in view.functions for text in func.comments.values())
+    assert view.comments[cls.address].startswith(f"[qt-meta] Q_OBJECT {'A' * MAX_NAME_CHARS}...\n")
+    assert any(f"[qt-meta] {'A' * MAX_NAME_CHARS}...: constructor" in text
+               for func in view.functions for text in func.comments.values())
+    assert any("are not named: its name has 1048576 characters" in text for _level, text, _logger in bn.LOG)
 
 
 def test_a_run_without_types_keeps_the_types_recorded_before():

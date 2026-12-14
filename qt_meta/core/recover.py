@@ -37,7 +37,8 @@ from .budget import WorkBudget
 from .errors import AnalysisCancelled, ParseError
 from .getters import DIRECT, decode_getter
 from .memory import MemoryImage
-from .metaobject import Layout, ParseCache, ParsedMetaObject, layouts_for_revision, parse_meta_object, read_related
+from .metaobject import (MAX_TOTAL_RELATED, Layout, MetaObjectRecord, ParseCache, ParsedMetaObject,
+                         layouts_for_revision, parse_meta_object, read_related)
 from .model import QtClass, QtMetadata
 from .resolve import Resolver
 from .scan import find_headers, find_pointer_slots
@@ -104,6 +105,11 @@ class _Search:
         self.notes: List[str] = []
         self.budget = WorkBudget()
         self.budget_noted = False
+        # related arrays already followed (their targets were tried), and the links the search may still follow
+        self.related_seen: Set[Tuple[int, Layout]] = set()
+        self.related_limit = MAX_TOTAL_RELATED
+        self.related_left = self.related_limit
+        self.related_noted = False
 
     def check(self) -> None:
         if self.should_cancel is not None and self.should_cancel():
@@ -199,6 +205,34 @@ class _Search:
                 return chosen
             self.up(chosen, list(found))
 
+    def related_links(self, record: MetaObjectRecord) -> Tuple[Tuple[int, int], ...]:
+        """The related links of ``record`` still to follow.
+
+        An array already followed (records may share one) gives nothing: its
+        targets were tried in the same layouts.  The links followed over the
+        whole search are capped at :data:`metaobject.MAX_TOTAL_RELATED`.
+        """
+        key = (record.related, record.layout)
+        if not record.related or key in self.related_seen:
+            return ()
+        self.related_seen.add(key)
+        related: Tuple[Tuple[int, int], ...] = ()
+        if self.related_left > 0:  # once the allowance is spent, arrays are not even read
+            try:
+                related = read_related(self.image, record)
+            except ParseError:
+                return ()
+            if len(related) <= self.related_left:
+                self.related_left -= len(related)
+                return related
+        related = related[:self.related_left]
+        self.related_left -= len(related)
+        if not self.related_noted:
+            self.related_noted = True
+            self.notes.append(f"the search followed the first {self.related_limit} related meta-object links; "
+                              "later related links were not followed")
+        return related
+
     def up(self, chosen: Dict[int, Tuple[ParsedMetaObject, str]], queue: List[ParsedMetaObject]) -> None:
         while queue:
             self.check()
@@ -212,11 +246,7 @@ class _Search:
                 found = decode_getter(self.image, record.super_getter, self.arch)
                 if found is not None and found.kind == DIRECT:
                     targets.append((found.address, "superclass getter"))
-            try:
-                related = read_related(self.image, record)
-            except ParseError:
-                related = ()
-            for direct, getter in related:
+            for direct, getter in self.related_links(record):
                 if direct:
                     targets.append((direct, "related link"))
                 if getter:
@@ -290,6 +320,7 @@ def analyze_image(image: MemoryImage, *, symbols: Optional[SymbolTable] = None,
         parsed, how = chosen[address]
         classes.append(QtClass(parsed, resolver.superclass(parsed), resolver.related(parsed), how))
         warnings.extend(f"{parsed.class_name}: {text}" for text in parsed.moc.warnings)
+    warnings.extend(resolver.notes)
     names: Dict[str, int] = {}
     for cls in classes:
         names[cls.name] = names.get(cls.name, 0) + 1

@@ -10,13 +10,13 @@ from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence,
 import binaryninja as bn
 
 from .core.cgen import data_spans, type_source
-from .core.connect import AddressUse, ConnectEdge, MethodRef, StringUse
+from .core.connect import MAX_CANDIDATES, AddressUse, ConnectEdge, MethodRef, StringUse
 from .core.errors import AnalysisCancelled
 from .core.memory import MemoryImage, Region
 from .core.metacall import (Abi, ActivateCall, Binding, DispatchCase, EmitNote, enum_type_map, method_prototype,
                             static_metacall_prototype)
 from .core.metaobject import Layout
-from .core.model import EXTERNAL, INTERNAL, NONE, RUNTIME, QtClass, QtMetadata
+from .core.model import EXTERNAL, INTERNAL, MAX_NAME_CHARS, NONE, RUNTIME, QtClass, QtMetadata, clip_name
 from .core.recover import AnalysisOptions, layouts_for_format
 from .core.report import COMMENT_PREFIX, class_comment, merge_comment, metadata_summary, strip_comment
 from .core.resolve import Resolver
@@ -824,11 +824,15 @@ def _label_class(bv, cls: QtClass, meta_type: str, types: _Types, options: Apply
     record = cls.record
     strings = cls.strings
     moc = cls.moc
-    ident = cls.identifier
     if options.label_tables:
-        _name_data(bv, record.address, f"{cls.name}::staticMetaObject", summary)
-        _name_data(bv, record.stringdata, f"qt_meta_stringdata_{ident}", summary)
-        _name_data(bv, record.data, f"qt_meta_data_{ident}", summary)
+        if len(cls.name) > MAX_NAME_CHARS:  # no real class name is this long; a clipped one could collide
+            log("debug", f"the tables of the class {clip_name(cls.name, 64)} at {record.address:#x} are not named: "
+                         f"its name has {len(cls.name)} characters")
+        else:
+            ident = cls.identifier
+            _name_data(bv, record.address, f"{cls.name}::staticMetaObject", summary)
+            _name_data(bv, record.stringdata, f"qt_meta_stringdata_{ident}", summary)
+            _name_data(bv, record.data, f"qt_meta_data_{ident}", summary)
     if options.type_tables:
         _define_var(bv, record.address, types.get(f"struct {meta_type}"), summary)
         header = "QByteArrayData" if strings.kind == QT5 else "QtMocString"
@@ -915,7 +919,8 @@ def apply_metadata(bv, md: QtMetadata, options: ApplyOptions, *, progress: Progr
                         _label_class(bv, cls, meta_type, types, options, summary)
                         if options.name_metacall and cls.static_metacall:
                             func = _function_at(bv, cls.static_metacall, summary, True)
-                            _name_function(bv, cls.static_metacall, f"{cls.name}::qt_static_metacall", summary)
+                            if len(cls.name) <= MAX_NAME_CHARS:
+                                _name_function(bv, cls.static_metacall, f"{cls.name}::qt_static_metacall", summary)
                             if func is not None and options.type_methods:
                                 _set_type(bv, func, static_metacall_prototype(), summary)
                     except AnalysisCancelled:
@@ -1009,12 +1014,15 @@ def apply_bindings(bv, md: QtMetadata, bindings: Dict[int, Binding], options: Ap
                 continue
             try:
                 func = _function_at(bv, addr, summary, True)
-                if options.name_methods:
+                # a crafted name is neither a symbol nor a type name (the comment clips it)
+                plausible = len(binding.class_name) <= MAX_NAME_CHARS and len(binding.member) <= MAX_NAME_CHARS
+                if options.name_methods and plausible:
                     _name_function(bv, addr, binding.name, summary)
                 if func is not None:
                     _set_comment(bv, addr, [binding.describe()], summary, func)
                 cls = classes.get(binding.class_name)
-                if options.type_methods and func is not None and binding.method is not None and cls is not None:
+                if options.type_methods and func is not None and binding.method is not None and cls is not None and \
+                        plausible:
                     prototype = method_prototype(cls, binding.method, abi, enums)
                     if prototype is not None:
                         _set_type(bv, func, prototype, summary)
@@ -1026,7 +1034,8 @@ def apply_bindings(bv, md: QtMetadata, bindings: Dict[int, Binding], options: Ap
 
 def apply_connections(bv, edges: Sequence[ConnectEdge], notes: Sequence[EmitNote],
                       functions: Dict[Tuple[str, int], int], signal_sites: Dict[int, int],
-                      summary: ApplySummary, *, string_only: Sequence[StringUse] = ()) -> None:
+                      summary: ApplySummary, *, string_only: Sequence[StringUse] = (),
+                      cancelled: Cancelled = None) -> None:
     """Comment connect sites and emits, and add cross-references for the connections.
 
     ``functions`` maps ``(class name, method index)`` to the method's
@@ -1034,20 +1043,25 @@ def apply_connections(bv, edges: Sequence[ConnectEdge], notes: Sequence[EmitNote
     A connection with a known signal function and slot function gets a
     reference from the signal's activate call to the slot (so the slot's
     callers show the signals that reach it), and the connect site gets
-    references to both functions.
+    references to both functions (unless a side is ambiguous: more than
+    ``MAX_CANDIDATES`` candidates).  ``cancelled`` is polled every 256 edges;
+    a cancelled run raises :class:`AnalysisCancelled` and reverts its changes.
     """
     with _undo_group(bv):
-        for edge in edges:
+        for index, edge in enumerate(edges):
+            if not index % 256:
+                _check_cancel(cancelled)
             func = bv.get_function_at(edge.function)
             if func is None:
                 continue
             try:
                 _set_comment(bv, edge.site, [edge.describe()], summary, func)
-                for ref in edge.signals + edge.slots:
-                    target = functions.get((ref.class_name, ref.index))
-                    if target is not None and len(edge.signals) <= 4 and len(edge.slots) <= 4:
-                        func.add_user_code_ref(edge.site, target)
-                        summary.code_refs += 1
+                if edge.signal_total <= MAX_CANDIDATES and edge.slot_total <= MAX_CANDIDATES:
+                    for ref in edge.signals + edge.slots:
+                        target = functions.get((ref.class_name, ref.index))
+                        if target is not None:
+                            func.add_user_code_ref(edge.site, target)
+                            summary.code_refs += 1
                 signal, slot = edge.signal, edge.slot
                 if signal is not None and slot is not None:
                     sender = functions.get((signal.class_name, signal.index))

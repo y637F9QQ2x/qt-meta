@@ -12,27 +12,33 @@ error types, quickly and with bounded memory.
 
 from __future__ import annotations
 
+import json
 import random
 import struct
 import time
+from typing import List, Tuple
 
 import pytest
 
 from qt_meta.core import budget as budget_module
 from qt_meta.core import constants as C
+from qt_meta.core import report
+from qt_meta.core import resolve
 from qt_meta.core import symbols as symbols_module
 from qt_meta.core.budget import WorkBudget
 from qt_meta.core.cgen import data_spans
-from qt_meta.core.connect import AddressUse, MethodIndex, MethodRef, StringUse, pair_address_uses, pair_string_uses
+from qt_meta.core.connect import (MAX_CANDIDATES, AddressUse, MethodIndex, MethodRef, StringUse, pair_address_uses,
+                                  pair_string_uses)
 from qt_meta.core.errors import AnalysisCancelled, LimitError, ParseError
 from qt_meta.core.memory import MemoryImage, Region
-from qt_meta.core.metacall import Abi, DispatchCase, bind_dispatch, method_prototype
-from qt_meta.core.metaobject import Layout, parse_meta_object
-from qt_meta.core.model import QtMetadata
+from qt_meta.core.metacall import MEDIUM, Abi, Binding, DispatchCase, bind_dispatch, method_prototype
+from qt_meta.core.metaobject import MAX_RELATED, MAX_TOTAL_RELATED, Layout, parse_meta_object
+from qt_meta.core.model import MAX_NAME_CHARS, MAX_TEXT_CHARS, QtMetadata
 from qt_meta.core.moc import MAX_REFERENCED_CHARS, parse_moc_data
 from qt_meta.core import recover
 from qt_meta.core.recover import AnalysisOptions, analyze_image, parse_class_at
-from qt_meta.core.report import class_declaration, declarations_text, metadata_markdown
+from qt_meta.core.report import (MAX_REPORT_CHARS, REPORT_TRUNCATED, class_comment, class_declaration,
+                                 declarations_text, metadata_export, metadata_markdown, metadata_plaintext)
 from qt_meta.core.signatures import MAX_TEMPLATE_DEPTH, parse_signal_slot, signature_key, type_key
 from qt_meta.core.strings import read_qt5_strings, read_qt6_strings
 from qt_meta.core.symbols import (DATA, ITANIUM, MSVC, MetaSymbol, Symbol, SymbolTable, mangling_scheme,
@@ -722,3 +728,329 @@ def test_symbol_table_recognizes_each_name_once(monkeypatch):
         assert table.meta_class_at(0x20) is None
     assert [m.class_name for m, _s in table.meta_symbols()] == ["QObject", "QObject"]
     assert len(calls) == 2
+
+
+# --------------------------------------------------------------------------- related meta objects at scale
+
+RELATED_RODATA = 0x100000
+RELATED_DATA = 0x400000
+RELATED_TEXT = 0x600000
+RELATED_NOTE = "related meta objects beyond the first {} links of this analysis were not resolved"
+SEARCH_NOTE = "the search followed the first {} related meta-object links; later related links were not followed"
+
+
+def _minimal_arrays(count: int, revision: int, qt5: bool) -> Tuple[bytearray, List[int]]:
+    """A one-string table ("A") and ``count`` data arrays of ``revision`` with every table empty."""
+    rodata = bytearray(string_table(["A"], qt5, 8, False))
+    arrays = []
+    for _ in range(count):
+        rodata += bytes(-len(rodata) % 8)
+        arrays.append(RELATED_RODATA + len(rodata))
+        rodata += struct.pack("<15I", revision, *([0] * 14))  # the header and the end-of-data marker
+    return rodata, arrays
+
+
+def _related_image(count: int, *, distinct: bool = False, entries: int = 255) -> Tuple[MemoryImage, List[int]]:
+    """``count`` Qt 5 records (x64) that share one string table and each have a minimal revision-7 data array
+    of their own, with relatedMetaObjects pointing at one shared array of ``entries`` links (``distinct``: one
+    array per record).  Every link names one of the records.  Returns the image and the record addresses."""
+    rodata, arrays = _minimal_arrays(count, 7, True)
+    tables = count if distinct else 1
+    span = 8 * (entries + 1)
+    records = [RELATED_DATA + tables * span + 48 * i for i in range(count)]
+    data = bytearray()
+    for table in range(tables):
+        data += struct.pack(f"<{entries + 1}Q", *[records[(table + j) % count] for j in range(entries)], 0)
+    for i in range(count):
+        related = RELATED_DATA + (i if distinct else 0) * span
+        data += struct.pack("<6Q", 0, RELATED_RODATA, arrays[i], 0, related, 0)
+    image = MemoryImage([Region(RELATED_RODATA, bytes(rodata), ".rodata"),
+                         Region(RELATED_DATA, bytes(data), ".data", writable=True)])
+    return image, records
+
+
+def _related_refs(md: QtMetadata) -> int:
+    return sum(len(cls.related) for cls in md.classes)
+
+
+def _cap_related(monkeypatch, limit: int) -> None:
+    monkeypatch.setattr(resolve, "MAX_TOTAL_RELATED", limit)
+    monkeypatch.setattr(recover, "MAX_TOTAL_RELATED", limit)
+
+
+def _counting(monkeypatch, module, name: str) -> list:
+    """Record the first argument of every call of ``module.name``."""
+    calls: list = []
+    original = getattr(module, name)
+
+    def counting(*args, **kwargs):
+        calls.append(args[1] if len(args) > 1 else args[0])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, counting)
+    return calls
+
+
+def test_records_sharing_one_related_array_are_capped(monkeypatch):
+    image, records = _related_image(2000)  # 510,000 related links before the cap: about 72 MiB of references
+    links = _counting(monkeypatch, resolve.Resolver, "link")
+    _cap_related(monkeypatch, 1000)
+    started = time.process_time()
+    md = analyze_image(image)
+    assert len(md.classes) == 2000 and _related_refs(md) == 1000
+    assert len(links) == 255  # the shared array is resolved once, not once per class
+    assert [w for w in md.warnings if "related" in w] == [RELATED_NOTE.format(1000)]
+    exported = metadata_export(md)
+    assert sum(len(cls["related"]) for cls in exported["classes"]) == 1000
+    assert time.process_time() - started < 30  # an algorithmic bound, not a benchmark
+    # the classes before the cap keep every link, unchanged
+    first = md.classes[0]
+    assert [(r.kind, r.name, r.address, r.via) for r in first.related] == [("internal", "A", address, "pointer")
+                                                                           for address in records[:255]]
+    assert [len(cls.related) for cls in md.classes[:5]] == [255, 255, 255, 235, 0]
+
+
+def test_the_default_related_cap():
+    assert MAX_TOTAL_RELATED == 1 << 16 and MAX_RELATED == 256
+    md = analyze_image(_related_image(400)[0])  # 102,000 links
+    assert _related_refs(md) == MAX_TOTAL_RELATED
+    assert RELATED_NOTE.format(MAX_TOTAL_RELATED) in md.warnings
+    small = analyze_image(_related_image(200)[0])  # 51,000 links: below the cap, nothing is cut
+    assert _related_refs(small) == 200 * 255 and not [w for w in small.warnings if "related" in w]
+
+
+def test_records_with_distinct_related_arrays_are_capped(monkeypatch):
+    image, _records = _related_image(400, distinct=True)  # 102,000 links in 400 arrays
+    reads = _counting(monkeypatch, recover, "read_related")
+    links = _counting(monkeypatch, resolve.Resolver, "link")
+    _cap_related(monkeypatch, 1000)
+    md = analyze_image(image)
+    assert len(md.classes) == 400 and _related_refs(md) == 1000
+    assert len(links) <= 1000 + 1  # the arrays past the cap are not resolved at all
+    assert len(reads) <= 1000 // 255 + 1  # nor read by the search once its allowance is spent
+    assert [w for w in md.warnings if "related" in w] == [SEARCH_NOTE.format(1000), RELATED_NOTE.format(1000)]
+
+
+def _getter(target: int, at: int) -> bytes:
+    """x86-64 ``lea rax, [rip+target]; ret`` placed at ``at``."""
+    return bytes([0x48, 0x8D, 0x05]) + struct.pack("<i", target - (at + 7)) + b"\xc3"
+
+
+def test_related_getters_are_decoded_once_per_array(monkeypatch):
+    count = 300
+    rodata, arrays = _minimal_arrays(count, 12, False)
+    span = 16 * 256  # 255 (direct, getter) pairs and the null pair
+    records = [RELATED_DATA + span + 64 * i for i in range(count)]
+    getters = [RELATED_TEXT + 16 * i for i in range(8)]
+    text = b"".join(_getter(records[i], address).ljust(16, b"\xcc") for i, address in enumerate(getters))
+    data = bytearray()
+    for j in range(255):
+        data += struct.pack("<2Q", 0, getters[j % len(getters)])
+    data += bytes(16)
+    for i in range(count):
+        data += struct.pack("<8Q", 0, 0, RELATED_RODATA, arrays[i], 0, RELATED_DATA, 0, 0)
+    image = MemoryImage([Region(RELATED_RODATA, bytes(rodata), ".rodata"),
+                         Region(RELATED_DATA, bytes(data), ".data", writable=True),
+                         Region(RELATED_TEXT, text, ".text", executable=True)])
+    resolved = _counting(monkeypatch, resolve, "decode_getter")
+    searched = _counting(monkeypatch, recover, "decode_getter")
+    _cap_related(monkeypatch, 1000)
+    md = analyze_image(image, arch="x86_64", options=AnalysisOptions(layouts=(Layout.QT6_INDIRECT,)))
+    assert len(md.classes) == count and _related_refs(md) == 1000
+    assert {(r.kind, r.via) for cls in md.classes for r in cls.related} == {("internal", "getter")}
+    assert [r.address for r in md.classes[0].related[:8]] == records[:8]
+    assert len(searched) == 255 and len(resolved) == 255  # 300 x 255 each before
+
+
+def test_mutated_related_links_stay_capped(monkeypatch):
+    _cap_related(monkeypatch, 100)
+    count, entries = 8, 32
+    image, records = _related_image(count, distinct=True, entries=entries)  # 256 links before the cap
+    rodata, data = image.regions
+    span = 8 * (entries + 1)
+    arrays = count * span
+    base = bytearray(data.data)
+    for table in range(count):  # past the first four, links lead to data that is no meta object (fewer
+        for j in range(4, entries):  # pointers to records keep the subclass-link search, and the test, fast)
+            struct.pack_into("<Q", base, table * span + 8 * j, RELATED_RODATA + 8 * (j % 5))
+    long_at = data.end  # an array longer than MAX_RELATED (unreadable), then its null entry
+    full = bytes(base) + struct.pack(f"<{MAX_RELATED + 5}Q", *([RELATED_RODATA] * (MAX_RELATED + 4)), 0)
+    field = 4 * 8  # relatedMetaObjects in a Qt 5 record
+    rng = random.Random(6161)
+    capped = decoded = 0
+    for _ in range(2000):
+        blob = bytearray(full)
+        for _ in range(rng.randint(1, 4)):
+            record = rng.choice(records)
+            target = rng.choice([0, RELATED_DATA, RELATED_DATA + span * rng.randrange(count), long_at, record,
+                                 record + 8, rng.choice(records), RELATED_DATA + rng.randrange(len(full)),
+                                 RELATED_DATA + len(full) - 8, RELATED_DATA + len(full) - 4, rng.getrandbits(64),
+                                 0x99990000])
+            struct.pack_into("<Q", blob, record - RELATED_DATA + field, target)
+        for _ in range(rng.randint(0, 8)):  # bit flips in the arrays
+            position = rng.choice([rng.randrange(arrays), len(data.data) + rng.randrange(len(full) - len(data.data))])
+            blob[position] ^= 1 << rng.randrange(8)
+        if rng.random() < 0.3:  # an array loses its null entry and runs into the next one
+            struct.pack_into("<Q", blob, span * rng.randrange(count) + 8 * entries, rng.choice(records))
+        if rng.random() < 0.1:  # cut at the end of the region
+            del blob[rng.randrange(len(blob)):]
+        mutated = MemoryImage([rodata, Region(RELATED_DATA, bytes(blob), ".data", writable=True)])
+        try:
+            md = analyze_image(mutated)
+        except ParseError:  # (LimitError included) the only error the core may raise
+            continue
+        decoded += 1
+        total = _related_refs(md)
+        assert total <= 100
+        capped += total == 100
+        assert RELATED_NOTE.format(100) not in md.warnings or total == 100  # the note means the cap was reached
+        json.dumps(metadata_export(md))
+    assert decoded > 1500 and capped > 100  # the mutations reach the cap, and most images still decode
+
+
+# --------------------------------------------------------------------------- long names in reports
+
+LONG = 1 << 20  # the longest string a table may hold
+REPORT_SLACK = 64 * 1024
+PUBLIC = 0x02  # method access
+
+
+def _qt6_image(strings: List[str], arrays: List[List[int]]) -> MemoryImage:
+    """A Qt 6 string table, the revision-12 data ``arrays`` and one Qt 6 record per array (all sharing the table
+    and one qt_static_metacall)."""
+    blob = bytearray()
+    starts = []
+    for words in arrays:
+        blob += bytes(-len(blob) % 8)
+        starts.append(0x400000 + len(blob))
+        blob += struct.pack(f"<{len(words)}I", *words)
+    records = b"".join(struct.pack("<7Q", 0, 0x100000, start, 0x700000, 0, 0, 0) for start in starts)
+    return MemoryImage([Region(0x100000, string_table(strings, False, 8, False), ".rodata"),
+                        Region(0x400000, bytes(blob), ".rodata.moc"),
+                        Region(0x700000, b"\x55\xc3" + bytes(14), ".text", executable=True),
+                        Region(0x800000, records, ".data", writable=True)])
+
+
+def _constructor_array(count: int) -> List[int]:
+    """Class name: string 0; ``count`` constructors without parameters whose name and tag are string 1."""
+    blocks = C.HEADER_SIZE + 6 * count
+    entries: List[int] = []
+    for i in range(count):
+        entries += [1, 0, blocks + i, 1, C.METHOD_CONSTRUCTOR | PUBLIC, 0]
+    return [12, 0, 0, 0, 0, 0, 0, 0, 0, 0, count, C.HEADER_SIZE, 0, 0] + entries + [0] * count + [0]
+
+
+def _notify_array(count: int) -> List[int]:
+    """Class "C" (string 0) with one signal named by string 1 and ``count`` properties named by string 2 whose
+    NOTIFY is that signal (the signal's name is referenced once, printed once per property)."""
+    flags = C.PROP_READABLE | C.PROP_DESIGNABLE | C.PROP_SCRIPTABLE | C.PROP_STORED
+    header = [12, 0, 0, 0, 1, C.HEADER_SIZE, count, C.HEADER_SIZE + 7, 0, 0, 0, 0, 0, 1]
+    return header + [1, 0, C.HEADER_SIZE + 6, 2, C.METHOD_SIGNAL | PUBLIC, 0] + [43] + [2, 2, flags, 0, 0] * count + [0]
+
+
+def _long_property_array() -> List[int]:
+    """Class "C" with 15 properties named by string 1 (read, written, reset and bindable: five prints each)."""
+    flags = (C.PROP_READABLE | C.PROP_WRITABLE | C.PROP_RESETTABLE | C.PROP_STD_CPP_SET | C.PROP_DESIGNABLE |
+             C.PROP_SCRIPTABLE | C.PROP_STORED | C.PROP_BINDABLE)
+    return [12, 0, 0, 0, 0, 0, 15, C.HEADER_SIZE, 0, 0, 0, 0, 0, 0] + [1, 2, flags, 0xFFFFFFFF, 0] * 15 + [0]
+
+
+def _analyze_qt6(image: MemoryImage) -> QtMetadata:
+    return analyze_image(image, options=AnalysisOptions(layouts=(Layout.QT6,)))
+
+
+def _assert_reports_bounded(md: QtMetadata, *, truncated: bool) -> None:
+    texts = (metadata_markdown(md, "R"), metadata_plaintext(md, "R"), declarations_text(md))
+    for text in texts:
+        assert len(text) <= MAX_REPORT_CHARS + REPORT_SLACK
+        assert (REPORT_TRUNCATED in text) == truncated
+    assert texts[0].rstrip().endswith(REPORT_TRUNCATED) == truncated
+    assert texts[2].rstrip().endswith(f"// {REPORT_TRUNCATED}") == truncated  # still C++: a comment
+    assert len(json.dumps(metadata_export(md))) < 16 << 20
+    for cls in md.classes:
+        assert all(len(line) <= MAX_NAME_CHARS + 128 for line in class_comment(cls))
+
+
+def test_constructor_lines_do_not_repeat_a_long_class_name():
+    started = time.process_time()
+    md = _analyze_qt6(_qt6_image(["A" * LONG, ""], [_constructor_array(4096)]))
+    [cls] = md.classes
+    assert len(cls.name) == LONG and len(cls.moc.constructors) == 4096 and not md.warnings
+    _assert_reports_bounded(md, truncated=True)  # 4 GiB of constructor lines per text before
+    clipped = "A" * MAX_NAME_CHARS + "..."
+    assert f"\n### {clipped}\n" in metadata_markdown(md, "R")
+    assert f"    Q_INVOKABLE {clipped}();" in class_declaration(cls).splitlines()
+    assert class_comment(cls)[0] == f"Q_OBJECT {clipped}"
+    exported = metadata_export(md)["classes"][0]
+    assert exported["name"] == clipped and exported["constructors"][0]["declaration"] == f"{clipped}()"
+    ctor = Binding(cls.static_metacall, cls.name, "constructor", cls.short_name, MEDIUM, "qt_static_metacall case 0",
+                   cls.moc.constructors[0])
+    assert len(ctor.describe()) <= MAX_TEXT_CHARS + 3
+    assert time.process_time() - started < 30  # an algorithmic bound, not a benchmark
+
+
+def test_notify_references_to_a_long_signal_name_are_capped():
+    started = time.process_time()
+    md = _analyze_qt6(_qt6_image(["C", "s" * LONG, ""], [_notify_array(4096)]))
+    [cls] = md.classes
+    assert len(cls.moc.properties) == 4096 and {p.notify for p in cls.moc.properties} == {0}
+    _assert_reports_bounded(md, truncated=True)
+    line = class_declaration(cls).splitlines()[4]
+    assert line == f"    Q_PROPERTY(int  READ  NOTIFY {'s' * MAX_NAME_CHARS}...)"
+    notify = metadata_export(md)["classes"][0]["properties"][0]["notify"]
+    assert notify == "s" * MAX_NAME_CHARS + "...()"
+    assert time.process_time() - started < 30
+
+
+def test_one_long_property_name_shared_by_many_arrays_is_capped():
+    started = time.process_time()
+    md = _analyze_qt6(_qt6_image(["C", "p" * LONG], [_long_property_array()] * 8))
+    assert len(md.classes) == 8 and all(len(c.moc.properties) == 15 for c in md.classes)
+    _assert_reports_bounded(md, truncated=False)  # 600 MiB per text before: five prints of 1 MiB per property
+    name = "p" * MAX_NAME_CHARS + "..."
+    capital = "P" + name[1:]
+    assert (f"    Q_PROPERTY(int {name} READ {name} WRITE set{capital} RESET reset{capital} BINDABLE "
+            f"bindable{capital})") in class_declaration(md.classes[0]).splitlines()
+    assert time.process_time() - started < 30
+
+
+def test_a_cut_report_stops_building_member_lines(monkeypatch):
+    md = _analyze_qt6(_qt6_image(["A" * LONG, ""], [_constructor_array(4096)]))
+    lines = _counting(monkeypatch, report, "_method_line")
+    monkeypatch.setattr(report, "MAX_REPORT_CHARS", 1 << 16)
+    texts = (metadata_markdown(md, "R"), metadata_plaintext(md, "R"), declarations_text(md))
+    assert all(len(text) <= (1 << 16) + 1024 and REPORT_TRUNCATED in text for text in texts)
+    assert len(lines) <= 3 * ((1 << 16) // MAX_NAME_CHARS + 1)  # each line is over 1 KiB: the loops stop early
+    assert len(class_declaration(md.classes[0], limit=4096)) <= 4096 + 32
+    assert class_declaration(md.classes[0], limit=4096).endswith("\n// ... (truncated)")
+
+
+def test_real_names_are_printed_in_full():
+    name = "n" * MAX_NAME_CHARS  # as long as a name may be and still printed unchanged
+    md = _analyze_qt6(_qt6_image([name, ""], [_constructor_array(3)]))
+    text = class_declaration(md.classes[0])
+    assert f"class {name}\n" in text and text.count(f"Q_INVOKABLE {name}();") == 3 and "..." not in text
+    assert REPORT_TRUNCATED not in metadata_markdown(md, "R")
+
+
+# --------------------------------------------------------------------------- connections at scale
+
+
+def test_ambiguous_signature_does_not_multiply_with_connect_sites():
+    builder = ImageBuilder()
+    builder.add_class(FClass("S", signals=[FMethod("a")] * 5000), 7)  # one signature, 5,000 methods
+    md = analyze_image(builder.image())
+    assert [len(c.moc.signals) for c in md.classes] == [5000]
+    index = MethodIndex(md.classes)
+    signal, slot = parse_signal_slot(b"2a()", 0x9000), parse_signal_slot(b"1a()", 0x9010)
+    uses = [StringUse(0x1000, 20 * i, signal) for i in range(2000)] + \
+        [StringUse(0x1000, 20 * i + 7, slot) for i in range(2000)]
+    edges, unpaired = pair_string_uses(uses, index)
+    assert len(edges) == 2000 and not unpaired
+    for edge in edges:  # each edge held all 5,000 candidates per side before (about 1 MiB per edge)
+        assert len(edge.signals) == len(edge.slots) == MAX_CANDIDATES + 1
+        assert edge.signal_count == edge.slot_count == 5000 and edge.signal is None and edge.slot is None
+        assert "ambiguous: 5000 classes" in edge.describe()
+    assert sum(len(e.signals) + len(e.slots) for e in edges) <= 2 * (MAX_CANDIDATES + 1) * len(edges)
+    exported = metadata_export(md, edges=edges)["connections"]
+    assert {(len(c["signal_candidates"]), c["signal_candidate_count"]) for c in exported} == {(5, 5000)}

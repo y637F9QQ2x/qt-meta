@@ -2,24 +2,59 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from types import MappingProxyType
 from typing import Dict, Iterator, List, Mapping, Optional, Tuple
 
 from . import constants as C
 from .metaobject import Layout, MetaObjectRecord, ParsedMetaObject
-from .moc import MocData
+from .moc import Argument, Method, MocData
 from .strings import StringTable
 from .symbols import c_identifier, short_name
 
-__all__ = ["ClassRef", "EXTERNAL", "INTERNAL", "NONE", "QtClass", "QtMetadata", "RUNTIME", "UNKNOWN"]
+__all__ = ["ClassRef", "EXTERNAL", "INTERNAL", "MAX_NAME_CHARS", "MAX_TEXT_CHARS", "NONE", "QtClass", "QtMetadata",
+           "RUNTIME", "UNKNOWN", "clip_name", "clipped_method"]
 
 NONE = "none"            # no superclass (QObject itself, a gadget or a namespace)
 INTERNAL = "internal"    # a meta object in this binary
 EXTERNAL = "external"    # a meta object in another module, named by an import or extern symbol
 UNKNOWN = "unknown"      # a pointer the analysis could not attribute
 RUNTIME = "runtime"      # the link is written at run time (Qt 5 with an imported base class on Windows)
+
+#: The longest name (of a class, member, type, enum or key) that reports, comments, symbols and the
+#: export print in full.  Real C++ names are far shorter; a string table may hold names of up to
+#: 1 MiB, which a report would otherwise repeat on every line that mentions them.
+MAX_NAME_CHARS = 1024
+#: The longest composed text (a signature in a label, a function comment) printed in full.
+MAX_TEXT_CHARS = 4096
+
+
+def clip_name(text: str, limit: int = MAX_NAME_CHARS) -> str:
+    """``text``, or its first ``limit`` characters and ``...`` when it is longer."""
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def _fits(method: Method) -> bool:
+    if len(method.name) > MAX_NAME_CHARS or len(method.tag) > MAX_NAME_CHARS or \
+            len(method.return_name) > MAX_NAME_CHARS:
+        return False
+    return all(len(arg.type.name) <= MAX_NAME_CHARS and len(arg.name) <= MAX_NAME_CHARS for arg in method.arguments)
+
+
+def clipped_method(method: Method) -> Method:
+    """``method`` with its name, tag and type and parameter names clipped by :func:`clip_name`.
+
+    A method whose names all fit is returned as it is, so its signature and
+    declaration are the ones moc wrote.
+    """
+    if _fits(method):
+        return method
+    ret = method.return_type
+    return replace(method, name=clip_name(method.name), tag=clip_name(method.tag),
+                   return_type=None if ret is None else replace(ret, name=clip_name(ret.name)),
+                   arguments=tuple(Argument(replace(arg.type, name=clip_name(arg.type.name)), clip_name(arg.name))
+                                   for arg in method.arguments))
 
 
 @dataclass(frozen=True)

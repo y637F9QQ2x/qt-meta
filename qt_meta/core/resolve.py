@@ -18,13 +18,13 @@ elsewhere a null pointer means no superclass.
 
 from __future__ import annotations
 
-from typing import Dict, Mapping, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Tuple
 
 from . import constants as C
 from .errors import ParseError
 from .getters import DIRECT, NULL, decode_getter
 from .memory import MemoryImage
-from .metaobject import Layout, ParsedMetaObject, read_related
+from .metaobject import MAX_TOTAL_RELATED, Layout, MetaObjectRecord, ParsedMetaObject, read_related
 from .model import EXTERNAL, INTERNAL, NONE, RUNTIME, UNKNOWN, ClassRef
 from .symbols import EXTERNAL as SYM_EXTERNAL
 from .symbols import IMPORT_FUNCTION, IMPORT_SLOT, SymbolTable
@@ -33,7 +33,12 @@ __all__ = ["Resolver"]
 
 
 class Resolver:
-    """Resolves links against the recovered meta objects (by address) and the symbols."""
+    """Resolves links against the recovered meta objects (by address) and the symbols.
+
+    The related meta objects of one resolver (one analysis) are capped at
+    :data:`metaobject.MAX_TOTAL_RELATED` links in all; :attr:`notes` says when
+    the cap cut some off.
+    """
 
     def __init__(self, image: MemoryImage, symbols: SymbolTable, objects: Mapping[int, ParsedMetaObject],
                  arch: Optional[str] = None, runtime_links: bool = False) -> None:
@@ -45,6 +50,11 @@ class Resolver:
         self.by_name: Dict[str, ParsedMetaObject] = {}
         for parsed in objects.values():
             self.by_name.setdefault(parsed.class_name, parsed)
+        self.related_limit = MAX_TOTAL_RELATED
+        self.related_left = self.related_limit
+        self.notes: List[str] = []
+        # the links of each related array (by address and layout), resolved once: records may share one
+        self._related: Dict[Tuple[int, Layout], Tuple[ClassRef, ...]] = {}
 
     def _named(self, address: int, via: str) -> Optional[ClassRef]:
         found = self.symbols.meta_class_at(address)
@@ -116,8 +126,41 @@ class Resolver:
         return ClassRef(NONE)
 
     def related(self, parsed: ParsedMetaObject) -> Tuple[ClassRef, ...]:
+        """The related meta objects of ``parsed`` (cut once the analysis-wide cap is reached).
+
+        The links of one array are resolved once and shared by every record
+        that points at it (:class:`model.ClassRef` is immutable).
+        """
+        record = parsed.record
+        if not record.related:
+            return ()
+        key = (record.related, record.layout)
+        refs = self._related.get(key)
+        if refs is None:
+            if self.related_left <= 0:
+                self._related_cut()
+                return ()
+            refs = self._related[key] = self._resolve_related(record)
+        if len(refs) > self.related_left:
+            refs = refs[:self.related_left]
+            self._related_cut()
+        self.related_left -= len(refs)
+        return refs
+
+    def _resolve_related(self, record: MetaObjectRecord) -> Tuple[ClassRef, ...]:
+        """The links of the related array of ``record``, at most one more than the allowance left.
+
+        One more than the allowance tells :meth:`related` that the array is
+        cut; once it is, the allowance is spent, so no later record needs the
+        links that were never resolved.
+        """
         try:
-            pairs = read_related(self.image, parsed.record)
+            pairs = read_related(self.image, record)
         except ParseError:
-            return (ClassRef(UNKNOWN, "", parsed.record.related, "unreadable related meta objects"),)
-        return tuple(self.link(direct, getter) for direct, getter in pairs)
+            return (ClassRef(UNKNOWN, "", record.related, "unreadable related meta objects"),)
+        return tuple(self.link(direct, getter) for direct, getter in pairs[:self.related_left + 1])
+
+    def _related_cut(self) -> None:
+        if not self.notes:
+            self.notes.append(f"related meta objects beyond the first {self.related_limit} links of this analysis "
+                              "were not resolved")

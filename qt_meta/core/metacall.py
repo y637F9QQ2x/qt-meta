@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from . import constants as C
-from .model import QtClass
+from .model import MAX_TEXT_CHARS, QtClass, clip_name, clipped_method
 from .moc import Method, Property
 from .symbols import c_identifier
 
@@ -82,13 +82,15 @@ class Binding:
         return f"{self.class_name}::{self.member}"
 
     def describe(self) -> str:
+        """A function comment (names clipped, at most about :data:`model.MAX_TEXT_CHARS` characters)."""
+        class_name = clip_name(self.class_name)
         if self.method is not None:
-            what = f"{self.role} {self.method.declaration(self.class_name)}"
+            what = f"{self.role} {clipped_method(self.method).declaration(class_name)}"
         elif self.prop is not None:
-            what = f"{self.role} of property {self.prop.type.name} {self.prop.name}"
+            what = f"{self.role} of property {clip_name(self.prop.type.name)} {clip_name(self.prop.name)}"
         else:
             what = self.role
-        return f"{self.class_name}: {what} ({self.evidence})"
+        return clip_name(f"{class_name}: {what} ({self.evidence})", MAX_TEXT_CHARS)
 
 
 @dataclass(frozen=True)

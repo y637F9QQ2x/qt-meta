@@ -31,7 +31,7 @@ import bisect
 from dataclasses import dataclass
 from typing import Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-from .model import QtClass
+from .model import MAX_TEXT_CHARS, QtClass, clip_name
 from .signatures import SignalSlotString, signature_key
 
 __all__ = ["AddressUse", "ConnectEdge", "MethodIndex", "MethodRef", "StringUse", "pair_address_uses",
@@ -40,7 +40,8 @@ __all__ = ["AddressUse", "ConnectEdge", "MethodIndex", "MethodRef", "StringUse",
 #: Largest distance (bytes) between the two references of one connect call.
 MAX_STRING_GAP = 160
 MAX_ADDRESS_GAP = 256
-#: Above this many candidate methods a signature is reported as ambiguous.
+#: Above this many candidate methods a signature is reported as ambiguous.  An edge keeps at most
+#: one more candidate than this per side (enough to tell that it is ambiguous) and the total count.
 MAX_CANDIDATES = 4
 
 
@@ -57,26 +58,43 @@ class MethodRef:
     def label(self) -> str:
         return f"{self.class_name}::{self.signature}"
 
+    @property
+    def short_label(self) -> str:
+        """:attr:`label` with the class name and the signature clipped (the same text for real names)."""
+        return f"{clip_name(self.class_name)}::{clip_name(self.signature, MAX_TEXT_CHARS)}"
+
 
 class MethodIndex:
-    """The methods of the recovered classes by signature key."""
+    """The methods of the recovered classes by signature key (and by signature key and kind)."""
 
     def __init__(self, classes: Iterable[QtClass]) -> None:
         self.by_key: Dict[str, List[MethodRef]] = {}
+        self._by_kind: Dict[Tuple[str, str], List[MethodRef]] = {}
         for cls in classes:
             for method in cls.moc.methods:
                 ref = MethodRef(cls.name, method.index, method.kind, method.signature)
-                self.by_key.setdefault(signature_key(method.signature), []).append(ref)
+                key = signature_key(method.signature)
+                self.by_key.setdefault(key, []).append(ref)
+                self._by_kind.setdefault((key, method.kind), []).append(ref)
 
-    def lookup(self, signature: str, code: str) -> Tuple[MethodRef, ...]:
-        """The methods ``signature`` can name for the SIGNAL/SLOT/METHOD ``code``, best kind first."""
-        refs = self.by_key.get(signature_key(signature), [])
+    def lookup_counted(self, signature: str, code: str) -> Tuple[Tuple[MethodRef, ...], int]:
+        """The methods ``signature`` can name for the SIGNAL/SLOT/METHOD ``code`` (best kind first), and their count.
+
+        At most ``MAX_CANDIDATES + 1`` methods are returned: a signature that
+        many classes declare would otherwise put every one of them on each
+        connection that uses it.
+        """
+        key = signature_key(signature)
         order = {"2": ("signal",), "1": ("slot", "method", "signal"), "0": ("method", "slot", "signal")}[code]
         for kind in order:
-            found = tuple(ref for ref in refs if ref.kind == kind)
-            if found:
-                return found
-        return ()
+            refs = self._by_kind.get((key, kind))
+            if refs:
+                return tuple(refs[:MAX_CANDIDATES + 1]), len(refs)
+        return (), 0
+
+    def lookup(self, signature: str, code: str) -> Tuple[MethodRef, ...]:
+        """The methods ``signature`` can name for ``code`` (at most ``MAX_CANDIDATES + 1``, best kind first)."""
+        return self.lookup_counted(signature, code)[0]
 
 
 @dataclass(frozen=True)
@@ -105,7 +123,12 @@ class AddressUse:
 
 @dataclass(frozen=True)
 class ConnectEdge:
-    """One connection: the sender signal and the receiving method (each with candidates)."""
+    """One connection: the sender signal and the receiving method (each with candidates).
+
+    ``signals`` and ``slots`` hold at most ``MAX_CANDIDATES + 1`` candidates;
+    ``signal_count`` and ``slot_count`` are the numbers of methods that
+    matched (0 when not known: then the candidates are all of them).
+    """
 
     kind: str
     function: int
@@ -116,35 +139,51 @@ class ConnectEdge:
     slots: Tuple[MethodRef, ...] = ()
     location: str = ""
     sites: Tuple[int, ...] = ()
+    signal_count: int = 0
+    slot_count: int = 0
 
     @property
     def signal(self) -> Optional[MethodRef]:
-        return self.signals[0] if len(self.signals) == 1 else None
+        return self.signals[0] if len(self.signals) == 1 and self.signal_count <= 1 else None
 
     @property
     def slot(self) -> Optional[MethodRef]:
-        return self.slots[0] if len(self.slots) == 1 else None
+        return self.slots[0] if len(self.slots) == 1 and self.slot_count <= 1 else None
 
-    def _side(self, refs: Tuple[MethodRef, ...], text: str) -> str:
-        if len(refs) == 1:
-            return refs[0].label
+    @property
+    def signal_total(self) -> int:
+        """How many methods the signal side matched."""
+        return max(self.signal_count, len(self.signals))
+
+    @property
+    def slot_total(self) -> int:
+        """How many methods the slot side matched."""
+        return max(self.slot_count, len(self.slots))
+
+    @staticmethod
+    def _side(refs: Tuple[MethodRef, ...], text: str, total: int) -> str:
         if not refs:
             return f"{text} (not in a recovered class)"
-        if len(refs) > MAX_CANDIDATES:
-            return f"{text} (ambiguous: {len(refs)} classes)"
-        return f"{text} (one of {', '.join(ref.class_name for ref in refs)})"
+        if total == 1:
+            return refs[0].short_label
+        if total > MAX_CANDIDATES:
+            return f"{text} (ambiguous: {total} classes)"
+        return f"{text} (one of {', '.join(clip_name(ref.class_name) for ref in refs)})"
 
     def describe(self) -> str:
         how = "connect" if self.kind == "string" else "connect (pointer to member)"
-        text = f"{how}: {self._side(self.signals, self.signal_text)} -> {self._side(self.slots, self.slot_text)}"
+        text = (f"{how}: {self._side(self.signals, self.signal_text, self.signal_total)} -> "
+                f"{self._side(self.slots, self.slot_text, self.slot_total)}")
         return text + (f" [{self.location}]" if self.location else "")
 
 
 def _edge(first: StringUse, second: StringUse, index: MethodIndex) -> ConnectEdge:
     signal, slot = first.string, second.string
-    return ConnectEdge("string", first.function, first.site, signal.text, slot.text,
-                       index.lookup(signal.signature, signal.code), index.lookup(slot.signature, slot.code),
-                       signal.location or slot.location, tuple(sorted((first.site, second.site))))
+    signals, signal_count = index.lookup_counted(signal.signature, signal.code)
+    slots, slot_count = index.lookup_counted(slot.signature, slot.code)
+    return ConnectEdge("string", first.function, first.site, signal.text, slot.text, signals, slots,
+                       signal.location or slot.location, tuple(sorted((first.site, second.site))), signal_count,
+                       slot_count)
 
 
 def _pair_in_order(ordered: Sequence[StringUse], index: MethodIndex, edges: List[ConnectEdge],
@@ -240,6 +279,7 @@ def pair_address_uses(uses: Sequence[AddressUse], methods: Mapping[int, MethodRe
             other = ordered[best]
             consumed.update((i, best))
             receiver = methods[other.target]
-            edges.append(ConnectEdge("pointer-to-member", function, min(use.site, other.site), sender.label,
-                                     receiver.label, (sender,), (receiver,), "", tuple(sorted((use.site, other.site)))))
+            edges.append(ConnectEdge("pointer-to-member", function, min(use.site, other.site), sender.short_label,
+                                     receiver.short_label, (sender,), (receiver,), "",
+                                     tuple(sorted((use.site, other.site)))))
     return edges

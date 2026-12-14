@@ -37,11 +37,14 @@ _T = TypeVar("_T")
 #: Decoded tables (or the error they raised) by what decides them; see :func:`parse_meta_object`.
 ParseCache = Dict[tuple, object]
 
-__all__ = ["Layout", "MAX_RELATED", "MetaObjectRecord", "ParsedMetaObject", "layouts_for_revision",
-           "parse_meta_object", "read_record", "read_related"]
+__all__ = ["Layout", "MAX_RELATED", "MAX_TOTAL_RELATED", "MetaObjectRecord", "ParsedMetaObject",
+           "layouts_for_revision", "parse_meta_object", "read_record", "read_related"]
 
 #: Hard cap on the related meta objects read from one class.
 MAX_RELATED = 256
+#: Related-meta-object links one analysis follows and keeps, over all classes (real binaries have at
+#: most a few thousand; many crafted records can share one array of :data:`MAX_RELATED` entries).
+MAX_TOTAL_RELATED = 1 << 16
 _CLASS_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*")
 
 

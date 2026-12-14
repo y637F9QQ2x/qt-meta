@@ -9,18 +9,21 @@ import time
 
 import pytest
 
+from qt_meta.core import report
 from qt_meta.core.errors import ParseError
 from qt_meta.core.getters import GetterTarget, decode_getter
 from qt_meta.core.memory import MemoryImage, Region
 from qt_meta.core.metaobject import Layout, parse_meta_object
+from qt_meta.core.model import MAX_NAME_CHARS
 from qt_meta.core.moc import parse_moc_data
 from qt_meta.core.recover import BUDGET_NOTE, AnalysisOptions, analyze_image, parse_class_at
-from qt_meta.core.report import declarations_text, metadata_export, metadata_markdown
+from qt_meta.core.report import (REPORT_TRUNCATED, class_comment, declarations_text, metadata_export,
+                                 metadata_markdown, metadata_plaintext)
 from qt_meta.core.signatures import find_signal_slot_strings, parse_signal_slot, signature_key, type_key
 from qt_meta.core.strings import read_qt5_strings, read_qt6_strings
 from qt_meta.core.symbols import MetaSymbol, _itanium_classes, meta_class_from_symbol
 
-from mocgen import FEnum, ImageBuilder, sample_class
+from mocgen import FClass, FEnum, FMethod, FProperty, ImageBuilder, sample_class
 from qtfixtures import load
 
 ITERATIONS = 2400
@@ -93,6 +96,47 @@ def test_mutated_images_never_raise_unexpected_errors(seed):
                 parse_class_at(broken, record, symbols=symbols)
             except ParseError:
                 pass
+
+
+def long_name_base():
+    """A class whose names are longer than the reports print, and a class that refers to it."""
+    builder = ImageBuilder()
+    name = "ns::" + "L" * 3000
+    signal = "s" * 2000
+    first = builder.add_class(FClass(name, signals=[FMethod(signal, params=[("int", "v" * 1500)])],
+                                     slots=[FMethod("t" * 1200, params=[("Q" * 1100, "w")])],
+                                     constructors=[FMethod("", "", [("int", f"x{n}")]) for n in range(6)],
+                                     properties=[FProperty("p" * 1800 + str(n), "int", notify=signal) for n in range(6)],
+                                     enums=[FEnum("E" * 1100, [("K" * 1300, 1)])], infos=[("k" * 1100, "v")]), 12)
+    builder.add_class(sample_class("Derived"), 12, superdata=first.record, related=[(first.record, 0)] * 3)
+    return builder.image(), [p.record for p in builder.placed]
+
+
+LONG_BASE = long_name_base()
+REPORT_CAP = 1 << 14  # small enough that the mutated reports often reach it
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_mutated_images_render_bounded_reports(seed, monkeypatch):
+    monkeypatch.setattr(report, "MAX_REPORT_CHARS", REPORT_CAP)
+    rng = random.Random(seed * 104729 + 61)
+    cut = 0
+    for _ in range(ITERATIONS // 4):
+        image, records = LONG_BASE
+        broken = mutate(image, rng)
+        md = analyze_image(broken, options=AnalysisOptions(allow_newer=rng.random() < 0.3))
+        for text in (metadata_markdown(md, "fuzz"), metadata_plaintext(md, "fuzz"), declarations_text(md)):
+            assert len(text) <= REPORT_CAP + 1024
+            cut += REPORT_TRUNCATED in text
+        json.dumps(metadata_export(md))
+        for cls in md.classes:
+            assert all(len(line) <= 2 * MAX_NAME_CHARS + 256 for line in class_comment(cls))
+        for record in records:
+            try:
+                parse_class_at(broken, record)
+            except ParseError:  # (LimitError included) the only error the parser raises
+                pass
+    assert cut >= 100  # the cap is exercised, not only met by small reports
 
 
 def test_bases_fit_the_default_budget():
