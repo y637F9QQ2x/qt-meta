@@ -497,7 +497,8 @@ class ParseHereTask(_Task):
         try:
             cls = self.cls = parse_class_at(inputs.image, self.address, symbols=inputs.symbols,
                                             layouts=inputs.options.layouts, arch=inputs.arch, known=known,
-                                            runtime_links=inputs.options.runtime_links)
+                                            runtime_links=inputs.options.runtime_links,
+                                            should_cancel=self._cancelled)
         except ParseError as exc:
             _notify(f"No Qt meta object at {self.address:#x}: {exc}", level="warn")
             return

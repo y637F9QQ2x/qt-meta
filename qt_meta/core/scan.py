@@ -24,12 +24,17 @@ from . import constants as C
 from .errors import AnalysisCancelled
 from .memory import MemoryImage
 
-__all__ = ["HEADER_BYTES", "WINDOW", "find_headers", "find_pointer_slots", "header_pattern", "plausible_header"]
+__all__ = ["HEADER_BYTES", "MAX_POINTER_SLOTS", "MAX_SLOTS_PER_VALUE", "WINDOW", "find_headers", "find_pointer_slots",
+           "header_pattern", "plausible_header"]
 
 WINDOW = 1 << 20
 HEADER_BYTES = 4 * C.HEADER_SIZE
 #: Largest table offset (in ints) the scanner accepts; a moc data array this large is implausible.
 MAX_OFFSET = 1 << 22
+#: Slots kept per candidate data array (moc writes one ``QMetaObject`` per array; relocations add a few).
+MAX_SLOTS_PER_VALUE = 16
+#: Slots one pointer search returns at most, so a pointer spray cannot exhaust memory.
+MAX_POINTER_SLOTS = 1 << 18
 
 Cancelled = Optional[Callable[[], bool]]
 
@@ -96,17 +101,27 @@ def find_headers(image: MemoryImage, ranges: Optional[Sequence[Tuple[int, int]]]
 
 
 def find_pointer_slots(image: MemoryImage, targets: Iterable[int], ranges: Optional[Sequence[Tuple[int, int]]] = None,
-                       *, should_cancel: Cancelled = None) -> List[Tuple[int, int]]:
+                       *, should_cancel: Cancelled = None, max_hits: Optional[int] = None,
+                       per_value: Optional[Iterable[int]] = None, max_per_value: int = MAX_SLOTS_PER_VALUE,
+                       notes: Optional[List[str]] = None) -> List[Tuple[int, int]]:
     """``(slot address, value)`` of every pointer-aligned slot in the data regions whose value is in ``targets``.
 
     Code regions (executable and not writable) are skipped.  A
     read-write-execute region holds data too and is searched, as is all
     memory when no region is marked as code (memory without permissions, or
     a binary whose only segment is read-write-execute).
+
+    ``max_hits`` caps the slots returned, and each value in ``per_value``
+    keeps at most ``max_per_value`` slots (moc writes one ``QMetaObject`` per
+    data array), so a crafted pointer spray cannot grow the result without
+    bound.  When a cap drops slots, a note is appended to ``notes``.
     """
     wanted: Set[int] = set(targets)
     if not wanted:
         return []
+    limited: Set[int] = set(per_value) if per_value is not None else set()
+    counts: Dict[int, int] = {}
+    capped_value = False
     code_only = [r for r in image.regions if r.executable and not r.writable]
     hits: List[Tuple[int, int]] = []
     for region, lo, hi in image.ranges_in(ranges):
@@ -115,7 +130,25 @@ def find_pointer_slots(image: MemoryImage, targets: Iterable[int], ranges: Optio
         _check(should_cancel)
         for index, (address, value) in enumerate(image.aligned_values(region, lo, hi)):
             if value in wanted:
+                if value in limited:
+                    seen = counts.get(value, 0)
+                    if seen >= max_per_value:
+                        capped_value = True
+                        continue
+                    counts[value] = seen + 1
+                if max_hits is not None and len(hits) >= max_hits:
+                    _note(notes, f"the pointer search stopped after {max_hits} matching slots; later slots were "
+                                 "not tried")
+                    return hits
                 hits.append((address, value))
             if not index & 0x3FFFF:
                 _check(should_cancel)
+    if capped_value:
+        _note(notes, f"some data arrays are referenced by more than {max_per_value} pointer slots; only the "
+                     f"first {max_per_value} of each were tried")
     return hits
+
+
+def _note(notes: Optional[List[str]], text: str) -> None:
+    if notes is not None and text not in notes:
+        notes.append(text)

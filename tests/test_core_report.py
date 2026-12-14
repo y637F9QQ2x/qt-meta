@@ -121,9 +121,9 @@ def test_export_and_summary():
     md = fixture_md()
     counter = md.find("Counter")
     bindings = [Binding(0x1000, "Counter", "slot", "setValue", "medium", "case 5", counter.moc.methods[5])]
-    data = metadata_export(md, bindings=bindings, edges=[ConnectEdge("string", 1, 2, "a", "b")], tool_version="1.0.2")
+    data = metadata_export(md, bindings=bindings, edges=[ConnectEdge("string", 1, 2, "a", "b")], tool_version="1.0.3")
     text = json.dumps(data)
-    assert json.loads(text)["version"] == "1.0.2" and len(data["classes"]) == 6
+    assert json.loads(text)["version"] == "1.0.3" and len(data["classes"]) == 6
     exported = next(c for c in data["classes"] if c["name"] == "Counter")
     assert exported["superclass"] == {"name": "QObject", "kind": "external", "address": exported["superclass"]["address"],
                                       "via": "getter, import slot"}

@@ -41,7 +41,7 @@ from .metaobject import (MAX_TOTAL_RELATED, Layout, MetaObjectRecord, ParseCache
                          layouts_for_revision, parse_meta_object, read_related)
 from .model import QtClass, QtMetadata
 from .resolve import Resolver
-from .scan import find_headers, find_pointer_slots
+from .scan import MAX_POINTER_SLOTS, find_headers, find_pointer_slots
 from .symbols import DATA, FUNCTION, SymbolTable
 
 __all__ = ["AnalysisOptions", "analyze_image", "layouts_for_format", "parse_class_at"]
@@ -193,7 +193,8 @@ class _Search:
             rounds += 1
             searched |= targets
             found: List[ParsedMetaObject] = []
-            for slot, value in find_pointer_slots(self.image, targets, should_cancel=self.should_cancel):
+            for slot, value in find_pointer_slots(self.image, targets, should_cancel=self.should_cancel,
+                                                  max_hits=MAX_POINTER_SLOTS, notes=self.notes):
                 if slot in chosen:
                     continue
                 before = len(self.order)
@@ -289,7 +290,8 @@ def analyze_image(image: MemoryImage, *, symbols: Optional[SymbolTable] = None,
     meta_symbols = symbols.meta_symbols()
     roots = {symbol.address for meta, symbol in meta_symbols if not meta.getter}
     report(f"Searching for meta objects ({len(headers)} candidate data arrays)")
-    hits = find_pointer_slots(image, set(headers) | roots, should_cancel=should_cancel)
+    hits = find_pointer_slots(image, set(headers) | roots, should_cancel=should_cancel, max_hits=MAX_POINTER_SLOTS,
+                              per_value=set(headers) - roots, notes=search.notes)
     ptr = image.ptrsize
     for index, (slot, value) in enumerate(hits):
         if not index & 0x3FF:
@@ -333,19 +335,27 @@ def analyze_image(image: MemoryImage, *, symbols: Optional[SymbolTable] = None,
 
 def parse_class_at(image: MemoryImage, address: int, *, symbols: Optional[SymbolTable] = None,
                    layouts: Optional[Sequence[Layout]] = None, arch: Optional[str] = None,
-                   known: Optional[Dict[int, ParsedMetaObject]] = None, runtime_links: bool = False) -> QtClass:
+                   known: Optional[Dict[int, ParsedMetaObject]] = None, runtime_links: bool = False,
+                   should_cancel: Cancelled = None) -> QtClass:
     """Decode the meta object at ``address`` (an explicit request: the checks are lenient).
 
     Each layout is tried strictly first, then leniently (revisions above 13
-    are read with the revision 13 rules); the first that decodes wins.  Raises
-    :class:`ParseError` listing every layout's failure.
+    are read with the revision 13 rules); the first that decodes wins.  The
+    attempts share one :class:`budget.WorkBudget` and one parse cache, like
+    the attempts of an analysis, and ``should_cancel`` is checked before each.
+    Raises :class:`ParseError` listing every layout's failure.
     """
     symbols = symbols if symbols is not None else SymbolTable()
     failures: List[str] = []
+    cache: ParseCache = {}
+    budget = WorkBudget()
     for strict in (True, False):
         for layout in layouts or ALL_LAYOUTS:
+            if should_cancel is not None and should_cancel():
+                raise AnalysisCancelled("parse cancelled")
             try:
-                parsed = parse_meta_object(image, address, layout, strict=strict, allow_newer=not strict)
+                parsed = parse_meta_object(image, address, layout, strict=strict, allow_newer=not strict,
+                                           cache=cache, budget=budget)
             except ParseError as exc:
                 failures.append(f"{layout.label}{'' if strict else ' (lenient)'}: {exc}")
                 continue

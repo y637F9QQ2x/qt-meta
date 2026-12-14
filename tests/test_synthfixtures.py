@@ -19,10 +19,25 @@ BINARY_SUFFIXES = {".gz", ".zip", ".xz", ".bz2", ".7z", ".tar", ".bin", ".exe", 
 TEXT_SUFFIXES = {".py", ".md", ".json", ".yml", ".yaml", ".toml", ".txt", ".sh", ".h", ".cpp", ".cfg", ".ini"}
 
 
-def _shipped_files():
-    for path in ROOT.rglob("*"):
-        if path.is_file() and not SKIPPED_DIRS & set(path.relative_to(ROOT).parts) and path.name != ".coverage":
+def _shipped_files(root: Path = ROOT):
+    # a local virtual environment (any directory holding pyvenv.cfg) is never shipped
+    venvs = [cfg.parent for cfg in root.rglob("pyvenv.cfg")]
+    for path in root.rglob("*"):
+        if path.is_file() and not SKIPPED_DIRS & set(path.relative_to(root).parts) and path.name != ".coverage" \
+                and not any(venv in path.parents for venv in venvs):
             yield path
+
+
+def test_shipped_files_skip_local_virtual_environments_only(tmp_path):
+    venv = tmp_path / ".venv"
+    (venv / "Scripts").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = /somewhere\n")
+    (venv / "Scripts" / "python.exe").write_bytes(b"MZ")
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "tool.exe").write_bytes(b"MZ")
+    (tmp_path / "README.md").write_text("x\n")
+    shipped = {p.relative_to(tmp_path).as_posix() for p in _shipped_files(tmp_path)}
+    assert shipped == {"pkg/tool.exe", "README.md"}
 
 
 @pytest.mark.parametrize("name", sorted(synthfixtures.TARGETS))

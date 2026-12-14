@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import binaryninja as bn
 
@@ -508,7 +508,10 @@ def string_uses(bv, image: MemoryImage, ranges: Optional[Sequence[Tuple[int, int
     whatever order the compiler loaded them in; the other references are
     paired by position.
     """
-    strings = find_signal_slot_strings(image, ranges, should_cancel=cancelled)
+    notes: List[str] = []
+    strings = find_signal_slot_strings(image, ranges, should_cancel=cancelled, notes=notes)
+    for note in notes:
+        log("warn", note)
     by_address = {string.address: string for string in strings}
     refs: Dict[int, List[Tuple[int, int]]] = {}
     functions: Dict[int, object] = {}
@@ -1005,6 +1008,7 @@ def apply_bindings(bv, md: QtMetadata, bindings: Dict[int, Binding], options: Ap
     abi = abi if abi is not None else view_abi(bv)
     enums = enum_type_map(md.classes)
     classes = md.by_name
+    by_address = md.by_address
     with _undo_group(bv):
         for index, (addr, binding) in enumerate(sorted(bindings.items())):
             if not index % 256:
@@ -1020,7 +1024,8 @@ def apply_bindings(bv, md: QtMetadata, bindings: Dict[int, Binding], options: Ap
                     _name_function(bv, addr, binding.name, summary)
                 if func is not None:
                     _set_comment(bv, addr, [binding.describe()], summary, func)
-                cls = classes.get(binding.class_name)
+                cls = by_address.get(binding.class_address) if binding.class_address is not None else \
+                    classes.get(binding.class_name)
                 if options.type_methods and func is not None and binding.method is not None and cls is not None and \
                         plausible:
                     prototype = method_prototype(cls, binding.method, abi, enums)
@@ -1033,12 +1038,12 @@ def apply_bindings(bv, md: QtMetadata, bindings: Dict[int, Binding], options: Ap
 
 
 def apply_connections(bv, edges: Sequence[ConnectEdge], notes: Sequence[EmitNote],
-                      functions: Dict[Tuple[str, int], int], signal_sites: Dict[int, int],
+                      functions: Mapping[MethodKey, int], signal_sites: Dict[int, int],
                       summary: ApplySummary, *, string_only: Sequence[StringUse] = (),
                       cancelled: Cancelled = None) -> None:
     """Comment connect sites and emits, and add cross-references for the connections.
 
-    ``functions`` maps ``(class name, method index)`` to the method's
+    ``functions`` maps ``(class, method index)`` (see :func:`method_functions`) to the method's
     function; ``signal_sites`` maps a signal function to its activate call.
     A connection with a known signal function and slot function gets a
     reference from the signal's activate call to the slot (so the slot's
@@ -1058,14 +1063,14 @@ def apply_connections(bv, edges: Sequence[ConnectEdge], notes: Sequence[EmitNote
                 _set_comment(bv, edge.site, [edge.describe()], summary, func)
                 if edge.signal_total <= MAX_CANDIDATES and edge.slot_total <= MAX_CANDIDATES:
                     for ref in edge.signals + edge.slots:
-                        target = functions.get((ref.class_name, ref.index))
+                        target = _method_function(functions, ref)
                         if target is not None:
                             func.add_user_code_ref(edge.site, target)
                             summary.code_refs += 1
                 signal, slot = edge.signal, edge.slot
                 if signal is not None and slot is not None:
-                    sender = functions.get((signal.class_name, signal.index))
-                    receiver = functions.get((slot.class_name, slot.index))
+                    sender = _method_function(functions, signal)
+                    receiver = _method_function(functions, slot)
                     if sender is not None and receiver is not None:
                         sender_func = bv.get_function_at(sender)
                         if sender_func is not None:
@@ -1127,36 +1132,54 @@ def is_internal_function(bv) -> Callable[[int], bool]:
     return check
 
 
-def method_functions(bindings: Dict[int, Binding], md: Optional[QtMetadata] = None) -> Dict[Tuple[str, int], int]:
-    """``{(class name, method index): function}`` from the bindings of methods.
+MethodKey = Tuple[Union[str, int], int]
 
-    With ``md``, the clones of a method (the entries moc writes for calls that
-    leave out default arguments) map to the method's function too.
+
+def _method_function(functions: Mapping[MethodKey, int], ref: MethodRef) -> Optional[int]:
+    """The function of ``ref``: by its class's meta object when known, else by class name."""
+    if ref.class_address is not None:
+        found = functions.get((ref.class_address, ref.index))
+        if found is not None:
+            return found
+    return functions.get((ref.class_name, ref.index))
+
+
+def method_functions(bindings: Dict[int, Binding], md: Optional[QtMetadata] = None) -> Dict[MethodKey, int]:
+    """``{(class, method index): function}`` from the bindings of methods.
+
+    The class is the meta-object address when the binding knows it (two
+    classes may share a name), else the class name.  With ``md``, the clones
+    of a method (the entries moc writes for calls that leave out default
+    arguments) map to the method's function too.
     """
-    out: Dict[Tuple[str, int], int] = {}
+    out: Dict[MethodKey, int] = {}
     classes = md.by_name if md is not None else {}
+    by_address = md.by_address if md is not None else {}
     for addr, binding in sorted(bindings.items()):
         method = binding.method
         if method is None or method.kind == "constructor":
             continue
-        out.setdefault((binding.class_name, method.index), addr)
-        cls = classes.get(binding.class_name)
+        key: Union[str, int] = binding.class_name if binding.class_address is None else binding.class_address
+        out.setdefault((key, method.index), addr)
+        cls = classes.get(binding.class_name) if binding.class_address is None else by_address.get(key)
         if cls is None or method.cloned:
             continue
         for clone in cls.moc.methods[method.index + 1:]:
             if not clone.cloned or clone.name != method.name:
                 break
-            out.setdefault((binding.class_name, clone.index), addr)
+            out.setdefault((key, clone.index), addr)
     return out
 
 
-def method_refs(md: QtMetadata, functions: Dict[Tuple[str, int], int]) -> Dict[int, MethodRef]:
+def method_refs(md: QtMetadata, functions: Dict[MethodKey, int]) -> Dict[int, MethodRef]:
     """``{function: MethodRef}`` for the method functions."""
     out: Dict[int, MethodRef] = {}
     classes = md.by_name
-    for (name, index), addr in functions.items():
-        cls = classes.get(name)
+    by_address = md.by_address
+    for (key, index), addr in functions.items():
+        cls = by_address.get(key) if isinstance(key, int) else classes.get(key)
         method = cls.moc.method(index) if cls is not None else None
-        if method is not None:
-            out[addr] = MethodRef(name, index, method.kind, method.signature)
+        if cls is not None and method is not None:
+            out[addr] = MethodRef(cls.name, index, method.kind, method.signature,
+                                  cls.address if isinstance(key, int) else None)
     return out

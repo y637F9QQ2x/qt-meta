@@ -11,7 +11,7 @@ NOTIFY clause the signal's name).
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 from . import constants as C
 from .connect import ConnectEdge
@@ -122,13 +122,22 @@ class _Lines:
         return "\n".join(self.lines + list(note) if self.full else self.lines) + "\n"
 
 
-def _enum_lines(enum: Enumerator, macro: str) -> List[str]:
-    keys = ", ".join(f"{clip_name(k.name)} = {k.value:#x}" if enum.is_flag else
-                     f"{clip_name(k.name)} = {enum.signed_value(k)}" for k in enum.keys)
+def _enum_lines(enum: Enumerator, macro: str, declared: Optional[Set[str]] = None) -> List[str]:
+    """The declaration and macro lines of ``enum``.
+
+    ``declared`` holds the C++ enums the class already declared: Q_ENUM(E)
+    and Q_FLAG(Es) of one enum ``E`` declare ``enum E`` once.
+    """
     name, enum_name = clip_name(enum.name), clip_name(enum.enum_name)
-    base = " : quint64" if enum.is_64bit else ""
-    kind = "enum class" if enum.is_scoped else "enum"
-    lines = [f"{kind} {enum_name}{base} {{ {keys} }};"]
+    lines: List[str] = []
+    if declared is None or enum.enum_name not in declared:
+        if declared is not None:
+            declared.add(enum.enum_name)
+        keys = ", ".join(f"{clip_name(k.name)} = {k.value:#x}" if enum.is_flag else
+                         f"{clip_name(k.name)} = {enum.signed_value(k)}" for k in enum.keys)
+        base = " : quint64" if enum.is_64bit else ""
+        kind = "enum class" if enum.is_scoped else "enum"
+        lines.append(f"{kind} {enum_name}{base} {{ {keys} }};")
     if enum.is_flag and enum.name != enum.enum_name:
         lines.append(f"Q_DECLARE_FLAGS({name}, {enum_name})")
         lines.append(f"{macro.replace('ENUM', 'FLAG')}({name})")
@@ -260,8 +269,9 @@ def _declaration_lines(cls: QtClass, accessors: Mapping[Tuple[str, str], str]) -
         yield f"{indent}Q_NAMESPACE"
         for info in moc.class_infos:
             yield f'{indent}Q_CLASSINFO("{info.name}", "{info.value}")'
+        declared: Set[str] = set()
         for enum in moc.enumerators:
-            for line in _enum_lines(enum, "Q_ENUM_NS"):
+            for line in _enum_lines(enum, "Q_ENUM_NS", declared):
                 yield f"{indent}{line}"
         for _name in namespace:
             yield "}"
@@ -281,8 +291,9 @@ def _declaration_lines(cls: QtClass, accessors: Mapping[Tuple[str, str], str]) -
     invokables = moc.invokables
     if moc.enumerators or any(not m.cloned for m in moc.constructors) or any(not m.cloned for m in invokables):
         yield "public:"
+        declared = set()
         for enum in moc.enumerators:
-            for line in _enum_lines(enum, "Q_ENUM"):
+            for line in _enum_lines(enum, "Q_ENUM", declared):
                 yield body + line
         for method in moc.constructors:
             if not method.cloned:
@@ -371,15 +382,21 @@ def class_comment(cls: QtClass) -> List[str]:
 def _hierarchy(md: QtMetadata) -> Iterator[str]:
     """The lines of the class tree, made one at a time."""
     roots: Dict[str, List[QtClass]] = {}
+    by_address = md.by_address
     for cls in md.classes:
-        if cls.superclass.kind != INTERNAL:
+        # a base inside the binary that was not recovered (rejected, or cut by the class limit) is a root
+        if cls.superclass.kind != INTERNAL or cls.superclass.address not in by_address:
             label = cls.superclass.name or ""
             roots.setdefault(label, []).append(cls)
+    shown: Set[int] = set()
 
     def walk(cls: QtClass, depth: int) -> Iterator[str]:
         if depth > 64:
             yield "  " * depth + "- ... (deeper subclasses omitted)"
             return
+        if cls.address in shown:  # a superclass cycle
+            return
+        shown.add(cls.address)
         yield "  " * depth + f"- {clip_name(cls.name)}" + ("" if cls.kind == "object" else f" ({cls.kind})")
         for child in md.children(cls):
             yield from walk(child, depth + 1)
@@ -394,6 +411,36 @@ def _hierarchy(md: QtMetadata) -> Iterator[str]:
         else:
             for cls in sorted(roots[root], key=lambda c: c.name):
                 yield from walk(cls, 0)
+    # classes whose superclass chain forms a cycle are reached from no root: list each once
+    if len(shown) < len(by_address):
+        cyclic = _cyclic(md.classes, by_address)
+        for cls in sorted(md.classes, key=lambda c: (c.name, c.address)):
+            if cls.address not in shown and cls.address in cyclic:
+                yield from walk(cls, 0)
+
+
+def _cyclic(classes: Iterable[QtClass], by_address: Mapping[int, QtClass]) -> Set[int]:
+    """The addresses of the classes whose chain of recovered superclasses never ends (linear time)."""
+    reaches: Dict[int, bool] = {}  # address -> its chain loops
+    for cls in classes:
+        path: List[int] = []
+        on_path: Set[int] = set()
+        current: Optional[QtClass] = cls
+        loops = False
+        while current is not None:
+            if current.address in reaches:
+                loops = reaches[current.address]
+                break
+            if current.address in on_path:
+                loops = True
+                break
+            path.append(current.address)
+            on_path.add(current.address)
+            superclass = current.superclass
+            current = by_address.get(superclass.address) if superclass.kind == INTERNAL else None
+        for address in path:
+            reaches[address] = loops
+    return {address for address, loops in reaches.items() if loops}
 
 
 def _cell(text: object) -> str:

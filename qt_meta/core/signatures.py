@@ -21,7 +21,7 @@ from typing import Callable, List, Optional, Sequence, Tuple
 from .errors import AnalysisCancelled
 from .memory import MemoryImage
 
-__all__ = ["CODE_KINDS", "SignalSlotString", "find_signal_slot_strings", "parse_signal_slot", "signature_key",
+__all__ = ["CODE_KINDS", "MAX_SIGNAL_STRINGS", "SignalSlotString", "find_signal_slot_strings", "parse_signal_slot", "signature_key",
            "split_signature", "type_key"]
 
 #: The leading code of a SIGNAL()/SLOT()/METHOD() string.
@@ -60,6 +60,9 @@ _CANONICAL = {alias: canonical for canonical, aliases in _SYNONYMS for alias in 
 #: Template arguments nested deeper than this are compared as written (no real signature nests
 #: this deep; the cap keeps a crafted type name from exhausting the recursion limit).
 MAX_TEMPLATE_DEPTH = 32
+#: SIGNAL()/SLOT() strings one search returns at most (real binaries hold thousands; the cap keeps a
+#: crafted section of short look-alike strings from exhausting memory and the per-string lookups).
+MAX_SIGNAL_STRINGS = 1 << 18
 
 
 def _split_top(text: str) -> List[str]:
@@ -165,12 +168,14 @@ def parse_signal_slot(raw: bytes, address: int = 0, following: bytes = b"") -> O
 
 def find_signal_slot_strings(image: MemoryImage, ranges: Optional[Sequence[Tuple[int, int]]] = None, *,
                              should_cancel: Optional[Callable[[], bool]] = None,
-                             window: int = 1 << 20) -> List[SignalSlotString]:
+                             window: int = 1 << 20, max_strings: int = MAX_SIGNAL_STRINGS,
+                             notes: Optional[List[str]] = None) -> List[SignalSlotString]:
     """Every SIGNAL/SLOT/METHOD string that starts in ``ranges``.
 
     The ranges are the data sections (on Mach-O, ``__cstring`` lies in the
     executable ``__TEXT`` segment); without ranges, all non-executable memory
-    is searched.
+    is searched.  At most ``max_strings`` strings are returned; when the cap
+    stops the search, a note is appended to ``notes``.
     """
     out: List[SignalSlotString] = []
     executable = False if ranges is None and any(r.executable for r in image.regions) else None
@@ -191,6 +196,11 @@ def find_signal_slot_strings(image: MemoryImage, ranges: Optional[Sequence[Tuple
                 following = data[match.end():match.end() + 512]
                 found = parse_signal_slot(raw, region.start + match.start(), following)
                 if found is not None:
+                    if len(out) >= max_strings:
+                        if notes is not None:
+                            notes.append(f"the search for SIGNAL()/SLOT() strings stopped after {max_strings} "
+                                         "strings; later strings were not used")
+                        return out
                     out.append(found)
             pos = stop
     return out

@@ -28,7 +28,7 @@ cross-references and comments.
 from __future__ import annotations
 
 import bisect
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .model import MAX_TEXT_CHARS, QtClass, clip_name
@@ -47,12 +47,17 @@ MAX_CANDIDATES = 4
 
 @dataclass(frozen=True)
 class MethodRef:
-    """A method of a recovered class, by class name and index in its method list."""
+    """A method of a recovered class, by class name and index in its method list.
+
+    ``class_address`` (the class's meta object, when known) tells apart two
+    classes of one name; it does not take part in comparisons.
+    """
 
     class_name: str
     index: int
     kind: str
     signature: str
+    class_address: Optional[int] = field(default=None, compare=False)
 
     @property
     def label(self) -> str:
@@ -72,7 +77,7 @@ class MethodIndex:
         self._by_kind: Dict[Tuple[str, str], List[MethodRef]] = {}
         for cls in classes:
             for method in cls.moc.methods:
-                ref = MethodRef(cls.name, method.index, method.kind, method.signature)
+                ref = MethodRef(cls.name, method.index, method.kind, method.signature, cls.address)
                 key = signature_key(method.signature)
                 self.by_key.setdefault(key, []).append(ref)
                 self._by_kind.setdefault((key, method.kind), []).append(ref)

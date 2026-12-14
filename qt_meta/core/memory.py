@@ -224,9 +224,15 @@ class MemoryImage:
             else:
                 merged.append((lo, hi))
         out: List[Tuple[Region, int, int]] = []
+        regions = self._regions
         for lo, hi in merged:
-            for region in self._regions:
-                if region.end <= lo or region.start >= hi or not region.readable:
+            # the regions are sorted and disjoint: start at the last one beginning at or before ``lo``
+            # and stop at the first one beginning at or after ``hi`` (O((ranges + regions) log regions))
+            for index in range(max(0, bisect.bisect_right(self._starts, lo) - 1), len(regions)):
+                region = regions[index]
+                if region.start >= hi:
+                    break
+                if region.end <= lo or not region.readable:
                     continue
                 if executable is not None and region.executable != executable:
                     continue

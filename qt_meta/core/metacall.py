@@ -26,7 +26,7 @@ express.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from . import constants as C
@@ -76,6 +76,8 @@ class Binding:
     evidence: str
     method: Optional[Method] = None
     prop: Optional[Property] = None
+    #: The meta object of the class (tells apart two classes of one name; not compared).
+    class_address: Optional[int] = field(default=None, compare=False)
 
     @property
     def name(self) -> str:
@@ -104,7 +106,9 @@ class EmitNote:
 
     @property
     def text(self) -> str:
-        return f"emit {self.class_name}::{self.signature}"
+        """The comment for the call site (names clipped, at most :data:`model.MAX_TEXT_CHARS` characters)."""
+        return clip_name(f"emit {clip_name(self.class_name)}::{clip_name(self.signature, MAX_TEXT_CHARS)}",
+                         MAX_TEXT_CHARS)
 
 
 def bind_signals(calls: Iterable[ActivateCall], classes: Mapping[int, QtClass]
@@ -126,7 +130,8 @@ def bind_signals(calls: Iterable[ActivateCall], classes: Mapping[int, QtClass]
                 function != cls.static_metacall:
             method = cls.moc.methods[first.index]
             bindings.append(Binding(function, cls.name, "signal", method.name, HIGH,
-                                    f"calls QMetaObject::activate with signal index {first.index}", method))
+                                    f"calls QMetaObject::activate with signal index {first.index}", method,
+                                    class_address=cls.address))
             continue
         for call in found:
             owner = classes[call.meta_object]
@@ -159,10 +164,12 @@ def bind_dispatch(cls: QtClass, cases: Iterable[DispatchCase]) -> List[Binding]:
         evidence = f"qt_static_metacall {label} case {case.index}"
         if call == invoke and 0 <= case.index < len(moc.methods):
             method = moc.methods[case.index]
-            out.append(Binding(target, cls.name, method.kind, method.name, MEDIUM, evidence, method))
+            out.append(Binding(target, cls.name, method.kind, method.name, MEDIUM, evidence, method,
+                               class_address=cls.address))
         elif call in creators and 0 <= case.index < len(moc.constructors):
             method = moc.constructors[case.index]
-            out.append(Binding(target, cls.name, "constructor", cls.short_name, MEDIUM, evidence, method))
+            out.append(Binding(target, cls.name, "constructor", cls.short_name, MEDIUM, evidence, method,
+                               class_address=cls.address))
         elif call in (read, write, reset) and 0 <= case.index < len(moc.properties):
             prop = moc.properties[case.index]
             if call == read:
@@ -173,7 +180,8 @@ def bind_dispatch(cls: QtClass, cases: Iterable[DispatchCase]) -> List[Binding]:
                     f"{prop.name}_write"
             else:
                 role, member = "RESET function", f"{prop.name}_reset"
-            out.append(Binding(target, cls.name, role, member, MEDIUM, evidence, None, prop))
+            out.append(Binding(target, cls.name, role, member, MEDIUM, evidence, None, prop,
+                               class_address=cls.address))
     return out
 
 
