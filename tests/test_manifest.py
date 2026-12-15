@@ -150,7 +150,7 @@ def test_engineering_configuration():
         assert line in pyproject, line
     workflows = ROOT / ".github" / "workflows"
     ci = (workflows / "ci.yml").read_text(encoding="utf-8")
-    for text in ("fail-fast: false", "[ubuntu-latest, windows-latest, macos-latest]",
+    for text in ("fail-fast: false", "os: [ubuntu-latest, windows-latest]",
                  '["3.10", "3.11", "3.12", "3.13"]'):
         assert text in ci, text
     assert "Vector35/plugin_actions@v1" in (workflows / "release.yml").read_text(encoding="utf-8")
