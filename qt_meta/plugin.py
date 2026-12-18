@@ -23,7 +23,7 @@ from . import __version__
 from . import bn_adapter as adapter
 from .core.connect import ConnectEdge, MethodIndex, pair_address_uses, pair_string_uses
 from .core.errors import AnalysisCancelled, ParseError
-from .core.metacall import Binding, bind_dispatch, bind_signals, merge_bindings
+from .core.metacall import Binding, DispatchCase, bind_dispatch, bind_signals, merge_bindings
 from .core.model import QtMetadata
 from .core.recover import analyze_image, parse_class_at
 from .core.report import declarations_text, metadata_export, metadata_markdown, metadata_plaintext
@@ -35,6 +35,8 @@ __all__ = ["MENU", "SETTINGS_GROUP", "DeclarationsTask", "ExportTask", "Options"
 MENU = "Qt Metadata Recovery"
 SETTINGS_GROUP = "qt_meta"
 CACHE_KEY = "qt_meta.analysis"
+#: Seconds between two cancellation checks while Binary Ninja's analysis is awaited.
+ANALYSIS_POLL_SECONDS = 0.1
 
 _REGISTERED = False
 _RUNNING: Set[object] = set()
@@ -233,7 +235,14 @@ def _cache(bv, analysis: Analysis) -> Analysis:
     return analysis
 
 
-def _launch(bv, task: "_Task") -> Optional["_Task"]:
+def _launch(bv, factory: Callable[[], "_Task"], *, quiet: bool = False) -> Optional["_Task"]:
+    """Start the task ``factory`` makes, unless a task already runs on ``bv``.
+
+    The view is reserved before the task is made: a Binary Ninja background
+    task shows in the status bar from the moment it is constructed, so a
+    command refused because the view is busy constructs none.  ``quiet`` (the
+    automatic run) only logs the refusal.
+    """
     key = _view_key(bv)
     with _RUNNING_LOCK:
         busy = key in _RUNNING
@@ -241,10 +250,11 @@ def _launch(bv, task: "_Task") -> Optional["_Task"]:
             _RUNNING.add(key)
     if busy:
         _notify(f"{MENU} is already running on {_file_name(bv)}. Wait for it to finish (or cancel it in the status "
-                "bar) and try again.", level="warn")
+                "bar) and try again.", level="warn", quiet=quiet)
         return None
-    task.guard = key
     try:
+        task = factory()
+        task.guard = key
         task.start()
     except Exception:
         with _RUNNING_LOCK:
@@ -290,7 +300,8 @@ class _Task(bn.BackgroundTaskThread):
         cached = cached_analysis(self.bv)
         if cached is not None:
             return cached
-        inputs = adapter.view_inputs(self.bv, max_classes=options.max_classes)
+        inputs = adapter.view_inputs(self.bv, max_classes=options.max_classes, cancelled=self._cancelled,
+                                     progress=self._progress)
         md = analyze_image(inputs.image, symbols=inputs.symbols, scan_ranges=inputs.scan_ranges,
                            options=inputs.options, arch=inputs.arch, progress=self._progress,
                            should_cancel=self._cancelled)
@@ -303,12 +314,30 @@ class _Task(bn.BackgroundTaskThread):
 
 def _inputs(task: _Task, analysis: Analysis) -> adapter.ViewInputs:
     if analysis.inputs is None:
-        analysis.inputs = adapter.view_inputs(task.bv)
+        analysis.inputs = adapter.view_inputs(task.bv, cancelled=task._cancelled, progress=task._progress)
     return analysis.inputs
 
 
+def _dispatch_cases(task: _Task, address: int, internal) -> Optional[List[DispatchCase]]:
+    """The switch cases of the ``qt_static_metacall`` at ``address`` (``None`` when it cannot be read)."""
+    func = task.bv.get_function_at(address)
+    if func is None:
+        return None
+    try:
+        return adapter.dispatch_cases(func, internal, cancelled=task._cancelled)
+    except AnalysisCancelled:
+        raise
+    except Exception as exc:  # an IL the adapter cannot read: the functions stay unnamed
+        adapter.log("debug", f"the qt_static_metacall at {address:#x} was not read: {exc}")
+        return None
+
+
 def find_bindings(task: _Task, analysis: Analysis) -> Tuple[Dict[int, Binding], List]:
-    """Signal functions (activate calls) and dispatched functions (qt_static_metacall switches)."""
+    """Signal functions (activate calls) and dispatched functions (qt_static_metacall switches).
+
+    A ``qt_static_metacall`` that several meta objects point to is read once;
+    cancellation is checked before every class.
+    """
     bv = task.bv
     md = analysis.md
     inputs = _inputs(task, analysis)
@@ -317,18 +346,21 @@ def find_bindings(task: _Task, analysis: Analysis) -> Tuple[Dict[int, Binding], 
     signal_bindings, notes = bind_signals(calls, md.by_address)
     found: List[Binding] = list(signal_bindings)
     internal = adapter.is_internal_function(bv)
+    read: Dict[int, Optional[List[DispatchCase]]] = {}  # qt_static_metacall address -> its cases
     for index, cls in enumerate(md.classes):
+        if task._cancelled():
+            raise AnalysisCancelled("cancelled")
         if not index % 32:
-            if task._cancelled():
-                raise AnalysisCancelled("cancelled")
             task._progress(f"Reading qt_static_metacall ({index}/{len(md.classes)})")
         if not cls.static_metacall:
             continue
-        func = bv.get_function_at(cls.static_metacall)
-        if func is None:
+        if cls.static_metacall not in read:
+            read[cls.static_metacall] = _dispatch_cases(task, cls.static_metacall, internal)
+        cases = read[cls.static_metacall]
+        if cases is None:
             continue
         try:
-            found.extend(bind_dispatch(cls, adapter.dispatch_cases(func, internal)))
+            found.extend(bind_dispatch(cls, cases))
         except Exception as exc:
             adapter.log("debug", f"{cls.name}: qt_static_metacall not read: {exc}")
     merged, conflicts = merge_bindings(found)
@@ -347,7 +379,9 @@ def find_connections(task: _Task, analysis: Analysis, functions: Dict[Tuple[str,
     _strings, uses = adapter.string_uses(bv, inputs.image, inputs.scan_ranges, cancelled=task._cancelled)
     # 32-bit x86 pushes the arguments right to left: the slot string is referenced before the signal string
     sender_first = not (inputs.image.ptrsize == 4 and inputs.arch == "x86")
-    edges, unpaired = pair_string_uses(uses, MethodIndex(md.classes), sender_first=sender_first)
+    task._progress("Matching SIGNAL()/SLOT() strings")
+    index = MethodIndex(md.classes, should_cancel=task._cancelled)
+    edges, unpaired = pair_string_uses(uses, index, sender_first=sender_first)
     refs = adapter.method_refs(md, functions)
     task._progress("Finding pointer-to-member connects")
     metacalls = {cls.static_metacall for cls in md.classes if cls.static_metacall}
@@ -404,21 +438,20 @@ class RecoverTask(_Task):
             if summary.cancelled:
                 return
             if apply.name_methods or apply.connect_refs:
-                updater = getattr(self.bv, "update_analysis_and_wait", None)
-                if callable(updater):
-                    self._progress("Waiting for analysis")
-                    updater()
+                self._wait_for_analysis()
                 bindings, notes = find_bindings(self, analysis)
                 analysis.bindings, analysis.methods_done = bindings, True
                 if apply.name_methods:
                     abi = adapter.view_abi(self.bv, _inputs(self, analysis).symbols)
-                    adapter.apply_bindings(self.bv, md, bindings, apply, summary, cancelled=self._cancelled, abi=abi)
+                    adapter.apply_bindings(self.bv, md, bindings, apply, summary, cancelled=self._cancelled, abi=abi,
+                                           progress=self._progress)
                 if apply.connect_refs:
                     functions = adapter.method_functions(bindings, md)
                     edges, unpaired = find_connections(self, analysis, functions)
                     analysis.edges, analysis.connections_done = edges, True
                     adapter.apply_connections(self.bv, edges, notes, functions, analysis.signal_sites, summary,
-                                              string_only=unpaired, cancelled=self._cancelled)
+                                              string_only=unpaired, cancelled=self._cancelled,
+                                              progress=self._progress)
             applied = summary.rows()
             adapter.log("info", f"{name}: {len(md.classes)} Qt classes; " +
                         ", ".join(f"{label.split(' (')[0].lower()} {value}" for label, value in applied if value != "0"))
@@ -432,6 +465,38 @@ class RecoverTask(_Task):
                                 metadata_plaintext(md, title, applied=applied, bindings=analysis.bindings.values(),
                                                    edges=analysis.edges))
         self.completed = True
+
+    def _wait_for_analysis(self) -> None:
+        """Wait until Binary Ninja's analysis of the view is done, and stop waiting when the task is cancelled.
+
+        ``update_analysis_and_wait`` blocks until the whole pending analysis
+        finishes, which can take minutes on a large binary still being
+        analyzed; it runs in a helper thread while this task checks for
+        Cancel every :data:`ANALYSIS_POLL_SECONDS`.  A cancelled task stops
+        waiting (the analysis itself goes on) and raises
+        :class:`AnalysisCancelled`; an error of the wait is raised here.
+        """
+        updater = getattr(self.bv, "update_analysis_and_wait", None)
+        if not callable(updater):
+            return
+        self._progress("Waiting for analysis")
+        done = threading.Event()
+        failures: List[BaseException] = []
+
+        def wait() -> None:
+            try:
+                updater()
+            except Exception as exc:  # raised in the task below
+                failures.append(exc)
+            finally:
+                done.set()
+
+        threading.Thread(target=wait, name=f"{MENU}: waiting for analysis", daemon=True).start()
+        while not done.wait(ANALYSIS_POLL_SECONDS):
+            if self._cancelled():
+                raise AnalysisCancelled("cancelled while waiting for analysis")
+        if failures:
+            raise failures[0]
 
 
 class DeclarationsTask(_Task):
@@ -491,7 +556,7 @@ class ParseHereTask(_Task):
         self.cls = None
 
     def _run(self) -> None:
-        inputs = adapter.view_inputs(self.bv, scan=False)
+        inputs = adapter.view_inputs(self.bv, scan=False, cancelled=self._cancelled, progress=self._progress)
         cached = cached_analysis(self.bv)
         known = {c.address: c.parsed for c in cached.md.classes} if cached is not None else {}
         try:
@@ -557,32 +622,32 @@ def _safe_check(check: Callable) -> Callable:
 
 def recover_all(bv) -> Optional[RecoverTask]:
     """Command: label, type and name everything, and add the connection references."""
-    return _launch(bv, RecoverTask(bv, "all"))  # type: ignore[return-value]
+    return _launch(bv, lambda: RecoverTask(bv, "all"))  # type: ignore[return-value]
 
 
 def label_meta_objects(bv) -> Optional[RecoverTask]:
     """Command: label and type the meta objects, their tables and qt_static_metacall."""
-    return _launch(bv, RecoverTask(bv, "label"))  # type: ignore[return-value]
+    return _launch(bv, lambda: RecoverTask(bv, "label"))  # type: ignore[return-value]
 
 
 def name_methods(bv) -> Optional[RecoverTask]:
     """Command: name and type the signal, slot, method and accessor functions."""
-    return _launch(bv, RecoverTask(bv, "methods"))  # type: ignore[return-value]
+    return _launch(bv, lambda: RecoverTask(bv, "methods"))  # type: ignore[return-value]
 
 
 def connection_references(bv) -> Optional[RecoverTask]:
     """Command: comment the connect() calls and emits and add signal-to-slot references."""
-    return _launch(bv, RecoverTask(bv, "connections"))  # type: ignore[return-value]
+    return _launch(bv, lambda: RecoverTask(bv, "connections"))  # type: ignore[return-value]
 
 
 def show_report_command(bv) -> Optional[RecoverTask]:
     """Command: analyze and report without changing the view."""
-    return _launch(bv, RecoverTask(bv, "report"))  # type: ignore[return-value]
+    return _launch(bv, lambda: RecoverTask(bv, "report"))  # type: ignore[return-value]
 
 
 def show_declarations(bv) -> Optional[DeclarationsTask]:
     """Command: show the recovered classes as C++ declarations."""
-    return _launch(bv, DeclarationsTask(bv))  # type: ignore[return-value]
+    return _launch(bv, lambda: DeclarationsTask(bv))  # type: ignore[return-value]
 
 
 def export_metadata(bv) -> Optional[ExportTask]:
@@ -590,14 +655,14 @@ def export_metadata(bv) -> Optional[ExportTask]:
     path = bn.get_save_filename_input("Export Qt metadata to", "JSON (*.json)", f"{_file_name(bv)}.qt-meta.json")
     if not path:
         return None
-    return _launch(bv, ExportTask(bv, str(path)))  # type: ignore[return-value]
+    return _launch(bv, lambda: ExportTask(bv, str(path)))  # type: ignore[return-value]
 
 
 def parse_here(bv, address: int) -> Optional[ParseHereTask]:
     """Command: decode the meta object that starts at the current address."""
     if bv is None or not isinstance(address, int):
         raise ValueError("Parse Meta Object Here needs a view and an address")
-    return _launch(bv, ParseHereTask(bv, address))  # type: ignore[return-value]
+    return _launch(bv, lambda: ParseHereTask(bv, address))  # type: ignore[return-value]
 
 
 def remove_comments_command(bv) -> Optional[RemoveCommentsTask]:
@@ -608,7 +673,7 @@ def remove_comments_command(bv) -> Optional[RemoveCommentsTask]:
                                      bn.MessageBoxButtonSet.YesNoButtonSet, bn.MessageBoxIcon.QuestionIcon)
         if answer != bn.MessageBoxButtonResult.YesButton:
             return None
-    return _launch(bv, RemoveCommentsTask(bv))  # type: ignore[return-value]
+    return _launch(bv, lambda: RemoveCommentsTask(bv))  # type: ignore[return-value]
 
 
 def _on_initial_analysis(bv) -> None:
@@ -618,7 +683,7 @@ def _on_initial_analysis(bv) -> None:
             return
         if adapter.view_state_found(bv):
             return  # recovered before (a saved database, possibly from the first release)
-        _launch(bv, RecoverTask(bv, "all", quiet=True))
+        _launch(bv, lambda: RecoverTask(bv, "all", quiet=True), quiet=True)  # no message box from the event
     except Exception as exc:  # an event callback must never raise into the core
         adapter.log("error", f"automatic run failed: {exc}")
 

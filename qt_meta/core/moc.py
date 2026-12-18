@@ -196,8 +196,12 @@ class Enumerator:
 
 @dataclass(frozen=True)
 class ClassInfo:
+    """A ``Q_CLASSINFO`` pair; ``name_index`` and ``value_index`` are its strings' indices in the string table."""
+
     name: str
     value: str
+    name_index: Optional[int] = None
+    value_index: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -330,6 +334,11 @@ class _Parser:
             self.work.take("chars", len(text), self.address)
         return text
 
+    def class_info(self, offset: int) -> ClassInfo:
+        """The class info whose name and value string indices are the ints at ``offset``."""
+        name_index, value_index = self.data[offset], self.data[offset + 1]
+        return ClassInfo(self.string(name_index), self.string(value_index), name_index, value_index)
+
     def type_info(self, raw: int) -> TypeInfo:
         if raw & C.IS_UNRESOLVED_TYPE:
             return TypeInfo(raw, self.string(raw & C.TYPE_NAME_INDEX_MASK))
@@ -367,8 +376,7 @@ class _Parser:
         self.table(e_count, e_offset, 4 if rev < 8 else 5, "enumerator")
         self.table(c_count, c_offset, method_size, "constructor")
         self.charge(2 * ci_count, "class infos")
-        infos = tuple(ClassInfo(self.string(self.data[ci_offset + 2 * i]), self.string(self.data[ci_offset + 2 * i + 1]))
-                      for i in range(ci_count))
+        infos = tuple(self.class_info(ci_offset + 2 * i) for i in range(ci_count))
         methods = self.methods(m_count, m_offset, signal_count)
         constructors = self.constructors(c_count, c_offset)
         properties = self.properties(p_count, p_offset, signal_count)

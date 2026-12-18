@@ -82,6 +82,24 @@ Names are only given where nothing but an analysis default (`sub_...`, `data_...
 there, so names from symbols, debug information or yourself are kept; data you typed
 yourself is not retyped.
 
+### Export format
+
+Export Metadata... writes one JSON object with `classes`, `string_tables`, `functions` (the
+named functions), `connections` and `warnings`. Each class lists its methods,
+constructors, properties, enums and class infos and the addresses of its tables. Names are
+clipped at 1024 characters (with `...`), as in the reports, but no string of the binary is
+lost:
+
+* `string_tables` holds each decoded string table once, every string in full. A class names
+  its table by `tables.string_table` (the position in `string_tables`) and
+  `tables.stringdata` (its address). Exports of version 1.0.3 and earlier wrote these
+  strings into every class, as `strings`; read them from `string_tables` instead.
+* Class infos are written in full, such as the `D-Bus Introspection` XML of a D-Bus adaptor
+  (several KiB), with `name_index` and `value_index`, the positions of their two strings in
+  the class's string table. Only past 16 MiB of class info text in one export (far more than
+  real binaries carry) is a longer text clipped like a name and marked `"clipped": true`; its
+  full text is still in `string_tables`.
+
 ## How the meta objects are found
 
 1. **Data arrays.** Every 4-byte aligned position whose 14 ints look like the
@@ -136,12 +154,15 @@ the format decides the layout, and a binary of unknown format is decided by the 
   through the vtable (virtual slots) and inlined slots are not named.
 * **Types.** `qt_static_metacall` gets `void (QObject* _o, QMetaObjectCall _c, int32_t _id,
   void** _a)`. A method gets a prototype with `this` first when its parameter passing is
-  unambiguous: integers, floating point, enums and flags, pointers, and the Qt classes that
+  unambiguous: integers, floating point, enums, pointers, and the Qt classes that
   are never trivially copyable and so are passed through a pointer (`QString`, `QVariant`,
   `QList<...>`, ...). Because moc normalizes `const T &` to `T`, other class types (which
   may be passed by value in registers or on the stack) leave the method named but untyped;
   so do class parameters of 32-bit MSVC builds, which copy a class passed by value into the
-  argument area. Class return values use the hidden result pointer of the C++ ABI: after
+  argument area, and flag types declared with `Q_DECLARE_FLAGS` (`QFlags<Enum>` is a class,
+  which MSVC returns through a hidden pointer; moc revision 7 does not record which flags
+  are such types, so a method using any flag type of a revision 7 class stays untyped).
+  Class return values use the hidden result pointer of the C++ ABI: after
   `this` for MSVC, before it for the Itanium ABI of GCC and Clang (MinGW builds of Windows
   programs included: the symbol mangling tells the two apart), and methods whose result
   pointer travels in a register of its own (AArch64) are left untyped. 32-bit Windows
@@ -194,6 +215,8 @@ Under **Settings > Qt Metadata Recovery**:
   and the Qt naming convention otherwise; default argument values are shown as `= {}`.
 * Pointer-to-member connects and the method switch analysis depend on Binary Ninja's IL and
   on the compiler not inlining the calls.
+* The walk of one `qt_static_metacall` reads at most 300,000 High Level IL instructions; a
+  larger one is read only in part, its later cases stay unnamed, and the log warns about it.
 * In a statically linked binary, a property case that only copies a member (a `MEMBER`
   property of a class type) calls a Qt library function, such as `QString`'s assignment;
   that function can be taken for the accessor. A function claimed for several members keeps
@@ -238,6 +261,7 @@ Opt-in environment variables of the tests:
 | --- | --- |
 | `QT_META_FIXTURES` | A directory of fixtures built locally from real moc output with `tests/fixtures/build.sh` (outside the repository, never committed): runs every fixture test on them too. Skipped when unset. |
 | `QT_META_REAL_BINARIES` | A directory of Qt binaries (or `os.pathsep`-separated files): checks that every exported `staticMetaObject` is found. Skipped when unset. |
+| `QT_META_PERF` | `1` also checks the wall-clock bounds of the scale tests (and of the real-binary test). Skipped by default: the default suite checks the work bounds functionally. |
 | `BN_PYTHON_API` | The directory that contains `binaryninja/` of a Binary Ninja installation, for `tests/test_api_conformance.py`; without it the usual installation folders are tried. |
 
 ## Prior art

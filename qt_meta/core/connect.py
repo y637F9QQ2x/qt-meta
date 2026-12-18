@@ -29,8 +29,9 @@ from __future__ import annotations
 
 import bisect
 from dataclasses import dataclass, field
-from typing import Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from .errors import AnalysisCancelled
 from .model import MAX_TEXT_CHARS, QtClass, clip_name
 from .signatures import SignalSlotString, signature_key
 
@@ -43,6 +44,8 @@ MAX_ADDRESS_GAP = 256
 #: Above this many candidate methods a signature is reported as ambiguous.  An edge keeps at most
 #: one more candidate than this per side (enough to tell that it is ambiguous) and the total count.
 MAX_CANDIDATES = 4
+#: Methods :class:`MethodIndex` keys between two cancellation checks.
+POLL_METHODS = 256
 
 
 @dataclass(frozen=True)
@@ -69,16 +72,39 @@ class MethodRef:
         return f"{clip_name(self.class_name)}::{clip_name(self.signature, MAX_TEXT_CHARS)}"
 
 
-class MethodIndex:
-    """The methods of the recovered classes by signature key (and by signature key and kind)."""
+def _matching_key(signature: str, types: Optional[Dict[str, str]] = None) -> str:
+    """The key :class:`MethodIndex` files ``signature`` under.
 
-    def __init__(self, classes: Iterable[QtClass]) -> None:
+    A signature longer than :data:`model.MAX_TEXT_CHARS` cannot be the
+    normalized form of a SIGNAL()/SLOT() string (those hold at most 1 KiB of
+    name and 400 characters of arguments), so it is keyed as written, less its
+    whitespace, instead of normalized type by type.
+    """
+    if len(signature) > MAX_TEXT_CHARS:
+        return "".join(signature.split())
+    return signature_key(signature, types)
+
+
+class MethodIndex:
+    """The methods of the recovered classes by signature key (and by signature key and kind).
+
+    ``should_cancel`` is polled every :data:`POLL_METHODS` methods; a
+    cancelled build raises :class:`AnalysisCancelled`.
+    """
+
+    def __init__(self, classes: Iterable[QtClass], *, should_cancel: Optional[Callable[[], bool]] = None) -> None:
         self.by_key: Dict[str, List[MethodRef]] = {}
         self._by_kind: Dict[Tuple[str, str], List[MethodRef]] = {}
+        types: Dict[str, str] = {}  # type name -> key, for the types many methods share
+        count = 0
         for cls in classes:
             for method in cls.moc.methods:
-                ref = MethodRef(cls.name, method.index, method.kind, method.signature, cls.address)
-                key = signature_key(method.signature)
+                if should_cancel is not None and not count % POLL_METHODS and should_cancel():
+                    raise AnalysisCancelled("cancelled")
+                count += 1
+                signature = method.signature
+                ref = MethodRef(cls.name, method.index, method.kind, signature, cls.address)
+                key = _matching_key(signature, types)
                 self.by_key.setdefault(key, []).append(ref)
                 self._by_kind.setdefault((key, method.kind), []).append(ref)
 
@@ -89,7 +115,7 @@ class MethodIndex:
         many classes declare would otherwise put every one of them on each
         connection that uses it.
         """
-        key = signature_key(signature)
+        key = _matching_key(signature)
         order = {"2": ("signal",), "1": ("slot", "method", "signal"), "0": ("method", "slot", "signal")}[code]
         for kind in order:
             refs = self._by_kind.get((key, kind))

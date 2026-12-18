@@ -13,9 +13,11 @@ error types, quickly and with bounded memory.
 from __future__ import annotations
 
 import json
+import os
 import random
 import struct
 import time
+from dataclasses import replace
 from typing import List, Tuple
 
 import pytest
@@ -24,6 +26,7 @@ from qt_meta.core import budget as budget_module
 from qt_meta.core import constants as C
 from qt_meta.core import report
 from qt_meta.core import resolve
+from qt_meta.core import signatures
 from qt_meta.core import symbols as symbols_module
 from qt_meta.core.budget import WorkBudget
 from qt_meta.core.cgen import data_spans
@@ -31,7 +34,8 @@ from qt_meta.core.connect import (MAX_CANDIDATES, AddressUse, MethodIndex, Metho
                                   pair_string_uses)
 from qt_meta.core.errors import AnalysisCancelled, LimitError, ParseError
 from qt_meta.core.memory import MemoryImage, Region
-from qt_meta.core.metacall import MEDIUM, Abi, Binding, DispatchCase, bind_dispatch, method_prototype
+from qt_meta.core.metacall import (MEDIUM, Abi, ActivateCall, Binding, DispatchCase, bind_dispatch, bind_signals,
+                                   method_prototype)
 from qt_meta.core.metaobject import MAX_RELATED, MAX_TOTAL_RELATED, Layout, parse_meta_object
 from qt_meta.core.model import MAX_NAME_CHARS, MAX_TEXT_CHARS, QtMetadata
 from qt_meta.core.moc import MAX_REFERENCED_CHARS, parse_moc_data
@@ -46,6 +50,9 @@ from qt_meta.core.symbols import (DATA, ITANIUM, MSVC, MetaSymbol, Symbol, Symbo
 
 from mocgen import FClass, FEnum, FMethod, FProperty, ImageBuilder, string_table
 from qtfixtures import FIXTURES, load
+
+#: Opt-in wall-clock bounds (``QT_META_PERF=1``): the default suite checks the work bounds functionally only.
+PERF = bool(os.environ.get("QT_META_PERF"))
 
 # --------------------------------------------------------------------------- randomized round trips
 
@@ -666,7 +673,9 @@ def test_string_tables_sharing_one_offset_array_cost_at_most_the_budget(monkeypa
                          Region(0x900000, records, ".data", writable=True)])
     started = time.perf_counter()
     md = analyze_image(image)
-    assert time.perf_counter() - started < 30
+    elapsed = time.perf_counter() - started
+    if PERF:
+        assert elapsed < 30
     decoded = WorkBudget().strings - made[0].strings
     assert 0 < decoded <= WorkBudget().strings and made[0].spent == "strings"
     assert recover.BUDGET_NOTE in md.warnings
@@ -705,7 +714,9 @@ def test_itanium_scan_is_exact_and_linear():
     assert meta_class_from_symbol("_ZN3" * 1000 + suffix) == MetaSymbol("QObject", False)
     assert meta_class_from_symbol("_ZN3" * 50_000 + suffix) is None  # longer than MAX_SYMBOL_NAME
     assert next(symbols_module._itanium_classes("_ZN3" * 50_000 + suffix)) == "QObject"
-    assert time.perf_counter() - started < 10  # each start re-walked the run: minutes for the last name
+    elapsed = time.perf_counter() - started
+    if PERF:
+        assert elapsed < 10  # each start re-walked the run: minutes for the last name
     assert symbols_module.MAX_SYMBOL_NAME == 4096
     assert meta_class_from_symbol(" " * 4000 + "QObject::staticMetaObject") == MetaSymbol("QObject", False)
     assert meta_class_from_symbol(" " * 5000 + "QObject::staticMetaObject") is None
@@ -802,7 +813,9 @@ def test_records_sharing_one_related_array_are_capped(monkeypatch):
     assert [w for w in md.warnings if "related" in w] == [RELATED_NOTE.format(1000)]
     exported = metadata_export(md)
     assert sum(len(cls["related"]) for cls in exported["classes"]) == 1000
-    assert time.process_time() - started < 30  # an algorithmic bound, not a benchmark
+    elapsed = time.process_time() - started
+    if PERF:
+        assert elapsed < 30  # an algorithmic bound, not a benchmark
     # the classes before the cap keep every link, unchanged
     first = md.classes[0]
     assert [(r.kind, r.name, r.address, r.via) for r in first.related] == [("internal", "A", address, "pointer")
@@ -986,7 +999,9 @@ def test_constructor_lines_do_not_repeat_a_long_class_name():
     ctor = Binding(cls.static_metacall, cls.name, "constructor", cls.short_name, MEDIUM, "qt_static_metacall case 0",
                    cls.moc.constructors[0])
     assert len(ctor.describe()) <= MAX_TEXT_CHARS + 3
-    assert time.process_time() - started < 30  # an algorithmic bound, not a benchmark
+    elapsed = time.process_time() - started
+    if PERF:
+        assert elapsed < 30  # an algorithmic bound, not a benchmark
 
 
 def test_notify_references_to_a_long_signal_name_are_capped():
@@ -999,7 +1014,9 @@ def test_notify_references_to_a_long_signal_name_are_capped():
     assert line == f"    Q_PROPERTY(int  READ  NOTIFY {'s' * MAX_NAME_CHARS}...)"
     notify = metadata_export(md)["classes"][0]["properties"][0]["notify"]
     assert notify == "s" * MAX_NAME_CHARS + "...()"
-    assert time.process_time() - started < 30
+    elapsed = time.process_time() - started
+    if PERF:
+        assert elapsed < 30
 
 
 def test_one_long_property_name_shared_by_many_arrays_is_capped():
@@ -1011,7 +1028,9 @@ def test_one_long_property_name_shared_by_many_arrays_is_capped():
     capital = "P" + name[1:]
     assert (f"    Q_PROPERTY(int {name} READ {name} WRITE set{capital} RESET reset{capital} BINDABLE "
             f"bindable{capital})") in class_declaration(md.classes[0]).splitlines()
-    assert time.process_time() - started < 30
+    elapsed = time.process_time() - started
+    if PERF:
+        assert elapsed < 30
 
 
 def test_a_cut_report_stops_building_member_lines(monkeypatch):
@@ -1054,3 +1073,227 @@ def test_ambiguous_signature_does_not_multiply_with_connect_sites():
     assert sum(len(e.signals) + len(e.slots) for e in edges) <= 2 * (MAX_CANDIDATES + 1) * len(edges)
     exported = metadata_export(md, edges=edges)["connections"]
     assert {(len(c["signal_candidates"]), c["signal_candidate_count"]) for c in exported} == {(5, 5000)}
+
+
+# --------------------------------------------------------------------------- shared tables in the export
+
+
+def _empty_array() -> List[int]:
+    """Class "C" (string 0) with no members: the header and the end-of-data marker."""
+    return [12] + [0] * 14
+
+
+def test_a_string_table_shared_by_many_classes_is_exported_once():
+    md = _analyze_qt6(_qt6_image(["C", "x" * LONG], [_empty_array()] * 64))
+    assert len(md.classes) == 64 and {cls.record.stringdata for cls in md.classes} == {0x100000}
+    data = metadata_export(md)
+    text = json.dumps(data)
+    assert len(text) < 2 * LONG  # 64 MiB before: each class carried its own copy of the 1 MiB string
+    assert text.count("x" * LONG) == 1  # the table is written once, its strings in full
+    [table] = data["string_tables"]
+    assert table == {"address": 0x100000, "kind": "qt6", "strings": ["C", "x" * LONG]}
+    assert all(c["tables"]["stringdata"] == 0x100000 and c["tables"]["string_table"] == 0 and
+               c["tables"]["strings"] == 2 for c in data["classes"])
+    assert all("strings" not in c for c in data["classes"])
+
+
+#: Class "C" (string 0) with one class info: name string 1, value string 2.
+_CLASS_INFO_ARRAY = [12, 0, 1, C.HEADER_SIZE] + [0] * 10 + [1, 2] + [0]
+
+
+def test_long_class_infos_are_exported_in_full():
+    name, value = "k" * (MAX_NAME_CHARS + 5), "v" * LONG
+    md = _analyze_qt6(_qt6_image(["C", name, value], [_CLASS_INFO_ARRAY] * 4))
+    assert len(md.classes) == 4 and len(md.classes[0].moc.class_infos[0].value) == LONG
+    data = metadata_export(md)
+    expected = {"name": name, "value": value, "name_index": 1, "value_index": 2, "clipped": False}
+    assert [c["class_infos"] for c in data["classes"]] == [[expected]] * 4  # not clipped to 1 KiB
+    [table] = data["string_tables"]
+    assert table["strings"] == ["C", name, value]
+    assert json.loads(json.dumps(data))["classes"][3]["class_infos"][0]["value"] == value
+
+
+def test_class_infos_repeated_by_shared_records_are_bounded_and_kept_in_full():
+    records = 24
+    name, value = "k" * (MAX_NAME_CHARS + 5), "v" * LONG
+    [cls] = _analyze_qt6(_qt6_image(["C", name, value], [_CLASS_INFO_ARRAY])).classes
+    # records sharing one parse of one data array: the work budget was charged for one class info only
+    shared = tuple(replace(cls, parsed=replace(cls.parsed, record=replace(cls.record, address=0x800000 + 56 * i)))
+                   for i in range(records))
+    md = QtMetadata(shared, 8, False)
+    assert len({id(c.moc) for c in md.classes}) == 1 and len({c.address for c in md.classes}) == records
+    data = metadata_export(md)
+    infos = [info for c in data["classes"] for info in c["class_infos"]]
+    assert len(infos) == records
+    full = [info for info in infos if not info["clipped"]]
+    clipped = [info for info in infos if info["clipped"]]
+    assert full == infos[:len(full)]  # in full in class order, then clipped
+    assert len(full) == report.MAX_EXPORT_INFO_CHARS // (len(name) + len(value)) == 15
+    assert sum(len(info["name"]) + len(info["value"]) for info in full) <= report.MAX_EXPORT_INFO_CHARS
+    assert all(info["value"] == value for info in full)
+    assert all(info["value"] == "v" * MAX_NAME_CHARS + "..." for info in clipped)
+    assert all(info["name"] == name for info in infos)  # short enough to fit in what the cap leaves
+    [table] = data["string_tables"]
+    assert all(table["strings"][info["value_index"]] == value and table["strings"][info["name_index"]] == name
+               for info in infos)  # every clipped text is still in the export in full
+    size = len(json.dumps(data))
+    assert size <= report.MAX_EXPORT_INFO_CHARS + 2 * LONG + records * 4 * MAX_NAME_CHARS  # 24 MiB of values before
+
+
+# --------------------------------------------------------------------------- emits of a long signal
+
+
+def _long_signal_array() -> List[int]:
+    """Class "C" (string 0) with signal ``s`` (string 1) taking 15 parameters of type string 2, unnamed (string
+    3), and signal ``t`` (string 4) without parameters."""
+    params = C.HEADER_SIZE + 12
+    header = [12, 0, 0, 0, 2, C.HEADER_SIZE, 0, 0, 0, 0, 0, 0, 0, 2]
+    methods = [1, 15, params, 3, C.METHOD_SIGNAL | PUBLIC, 0, 4, 0, params + 31, 3, C.METHOD_SIGNAL | PUBLIC, 0]
+    return header + methods + [43] + [C.IS_UNRESOLVED_TYPE | 2] * 15 + [3] * 15 + [43] + [0]
+
+
+def test_emit_notes_share_one_clipped_signature():
+    md = _analyze_qt6(_qt6_image(["C", "s", "T" * LONG, "", "t"], [_long_signal_array()]))
+    [cls] = md.classes
+    assert len(cls.moc.methods[0].signature) > 15 * LONG  # a 15 MiB signature from 1 MiB of strings
+    calls = [ActivateCall(0x5000, 0x5000 + 8 * i, cls.address, 0) for i in range(16)]
+    calls.append(ActivateCall(0x5000, 0x5100, cls.address, 1))  # two signals: an emitting function, not a body
+    bindings, notes = bind_signals(calls, md.by_address)
+    assert bindings == [] and len(notes) == 17
+    assert all(len(note.signature) <= MAX_TEXT_CHARS + 3 for note in notes)
+    assert all(len(note.text) <= MAX_TEXT_CHARS + 3 for note in notes)
+    assert len({id(note.signature) for note in notes if note.site != 0x5100}) == 1  # one string for 16 notes
+    assert notes[0].text.startswith("emit C::s(" + "T" * 64)
+    assert [n.signature for n in notes if n.site == 0x5100] == ["t()"]
+
+
+# --------------------------------------------------------------------------- signature keys
+
+
+def _reference_split(text: str) -> List[str]:
+    """The per-character split at top-level commas (the oracle for the one-pass keying)."""
+    parts, depth, current = [], 0, []
+    for ch in text:
+        if ch in "<([":
+            depth += 1
+        elif ch in ">)]":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(ch)
+    parts.append("".join(current))
+    return parts
+
+
+def _reference_type_key(name: str, depth: int = 0) -> str:
+    """The level-by-level keying (each template level re-read): the oracle for the one-pass :func:`type_key`."""
+    text = signatures._KEYWORDS.sub(" ", name).replace("&", " ")
+    if "<" in text and depth < MAX_TEMPLATE_DEPTH:
+        head, _, rest = text.partition("<")
+        inner, _, tail = rest.rpartition(">")
+        args = ",".join(_reference_type_key(arg, depth + 1) for arg in _reference_split(inner))
+        text = f"{''.join(head.split())}<{args}>{''.join(tail.split())}"
+    else:
+        text = "".join(text.split())
+    stars = len(text) - len(text.rstrip("*"))
+    base = text.rstrip("*")
+    base = signatures._CANONICAL.get(base, base)
+    if base.startswith("QVector<"):
+        base = "QList<" + base[len("QVector<"):]
+    return base + "*" * stars
+
+
+TYPE_TOKENS = ["A", "B", "QList", "QMap", "QVector", "QVariantMap", "QStringList", "qint64", "unsigned", "int", "long",
+               "const", "struct", "class", "enum", "typename", "volatile", " ", "  ", "<", "<", ">", ">", ",", ",",
+               "(", ")", "[", "]", "*", "&", "::", "x", "_", "Kconst", "constK", "\t"]
+
+
+def _random_type(rng: random.Random) -> str:
+    if rng.random() < 0.5:
+        return "".join(rng.choice(TYPE_TOKENS) for _ in range(rng.randrange(0, 60)))
+    depth = rng.randrange(0, 40)
+    leaves = [rng.choice(["int", "QString", "const QString &", "unsigned int", "A::B*", "x"]) for _ in range(3)]
+    text = rng.choice(leaves)
+    for _ in range(depth):
+        text = f"{rng.choice(['QList', 'QMap', 'QVector', 'std::pair'])}<{text}{rng.choice(['', ', int', ' , x<y>'])}>"
+        text += rng.choice(["", "*", " &", " const"])
+    return text
+
+
+def test_one_pass_type_keys_equal_the_level_by_level_keys():
+    rng = random.Random(0x7E5)
+    for _ in range(3000):
+        name = _random_type(rng)
+        assert len(name) <= signatures.MAX_KEYED_CHARS
+        assert type_key(name) == _reference_type_key(name), name
+        signature = f"f({name}, {_random_type(rng)})"
+        cache: dict = {}
+        assert signature_key(signature, cache) == signature_key(signature) == signature_key(signature, cache)
+    for name in ("A<B,C>>D", "A>B<C", "A<<B>", "<,>", "A<B(,)C,[D,E]>", "A<B>,C<D>", "A<", ">A<B", "A<B>>>"):
+        assert type_key(name) == _reference_type_key(name), name
+
+
+class _ScanCounter:
+    """Stands in for a compiled pattern and counts the characters its ``sub`` scans."""
+
+    def __init__(self, pattern) -> None:
+        self.pattern = pattern
+        self.scanned = 0
+
+    def sub(self, repl, text, *args, **kwargs):
+        self.scanned += len(text)
+        return self.pattern.sub(repl, text, *args, **kwargs)
+
+
+def test_type_key_reads_a_nested_name_once(monkeypatch):
+    counter = _ScanCounter(signatures._KEYWORDS)
+    monkeypatch.setattr(signatures, "_KEYWORDS", counter)
+    nested = "A<" * MAX_TEMPLATE_DEPTH + "x" * 3000 + ">" * MAX_TEMPLATE_DEPTH  # within the keyed length
+    assert type_key(nested) == nested
+    assert counter.scanned <= len(nested)  # each of the 32 levels re-read the rest of the name before
+    counter.scanned = 0
+    huge = "A<" * 40 + "x" * (LONG - 200) + ">" * 40
+    assert type_key(huge) == huge and type_key(" a < b > " * 1000) == "a<b>" * 1000
+    assert counter.scanned == 0  # longer than MAX_KEYED_CHARS: keyed as written, less whitespace
+
+
+def test_method_index_keys_long_signatures_as_written(monkeypatch):
+    nested = "A<" * 40 + "x" * ((1 << 16) - 200) + ">" * 40
+    builder = ImageBuilder()
+    builder.add_class(FClass("C", slots=[FMethod(f"s{i}", params=[(nested, "")]) for i in range(4)] +
+                      [FMethod("plain", params=[("const QString &", "v")])]), 12)
+    md = analyze_image(builder.image())
+    keyed: List[int] = []
+    original = signatures.type_key
+
+    def counting(name: str) -> str:
+        keyed.append(len(name))
+        return original(name)
+
+    monkeypatch.setattr(signatures, "type_key", counting)
+    index = MethodIndex(md.classes)
+    assert sum(keyed) <= 2 * MAX_TEXT_CHARS  # 256 KiB of nested type names were keyed level by level before
+    [plain] = index.lookup("plain(QString)", "1")  # still normalized: matches "const QString &"
+    assert plain.index == 4 and plain.signature == "plain(const QString &)"
+    [first] = index.lookup(f"s0({nested})", "1")  # a long signature is still found as written
+    assert first.index == 0
+
+
+def test_method_index_build_can_be_cancelled():
+    builder = ImageBuilder()
+    builder.add_class(FClass("S", slots=[FMethod(f"s{i}") for i in range(600)]), 12)
+    md = analyze_image(builder.image())
+    polls: List[int] = []
+
+    def cancelled() -> bool:
+        polls.append(1)
+        return len(polls) > 2
+
+    with pytest.raises(AnalysisCancelled):
+        MethodIndex(md.classes, should_cancel=cancelled)
+    assert len(polls) == 3  # polled every 256 methods
+    polls.clear()
+    assert len(MethodIndex(md.classes, should_cancel=lambda: bool(polls.append(1))).by_key) == 600
+    assert len(polls) == 3

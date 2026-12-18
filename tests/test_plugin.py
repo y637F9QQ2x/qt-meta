@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import threading
 
 import binaryninja as bn
 import pytest
 
 from qt_meta import bn_adapter as adapter
 from qt_meta import plugin
+from qt_meta.core.errors import AnalysisCancelled
 from qt_meta.core.metaobject import Layout
 
 from bnviews import (block, call, const, eq, if_, metacall_function, set_activate, switch, var, view_from_fixture,
@@ -225,6 +227,13 @@ def test_declarations_and_export(tmp_path):
     assert export.completed
     data = json.loads(target.read_text(encoding="utf-8"))
     assert data["version"] == plugin.__version__ and {c["name"] for c in data["classes"]} == {"Counter", "Display"}
+    for cls in data["classes"]:  # each class info, as written to the file, is its string table's text
+        strings = data["string_tables"][cls["tables"]["string_table"]]["strings"]
+        assert len(strings) == cls["tables"]["strings"] and "strings" not in cls
+        assert all(strings[i["name_index"]] == i["name"] and strings[i["value_index"]] == i["value"] and
+                   not i["clipped"] for i in cls["class_infos"])
+    [counter] = [c for c in data["classes"] if c["name"] == "Counter"]
+    assert [(i["name"], i["value"]) for i in counter["class_infos"]] == [("Author", 'test "suite"')]
     assert plugin.export_metadata(view) is None  # cancelled file dialog
     bad = plugin.ExportTask(view, str(tmp_path / "missing" / "dir" / "out.json"))
     bad.start()
@@ -325,3 +334,178 @@ def test_file_name_and_view_key():
         pass
 
     assert plugin._file_name(Bare()) == "view" and plugin._view_key(Bare())[0] == "object"
+
+
+# --------------------------------------------------------------------------- launching and cancelling
+
+
+def test_a_busy_view_constructs_no_task(monkeypatch):
+    view, _where = qt_view()
+    made = []
+    original = bn.BackgroundTaskThread.__init__
+
+    def counting(self, *args, **kwargs):
+        made.append(type(self).__name__)
+        original(self, *args, **kwargs)
+
+    monkeypatch.setattr(bn.BackgroundTaskThread, "__init__", counting)
+    plugin._RUNNING.add(plugin._view_key(view))
+    commands = (plugin.recover_all, plugin.label_meta_objects, plugin.name_methods, plugin.connection_references,
+                plugin.show_report_command, plugin.show_declarations, plugin.remove_comments_command)
+    for command in commands:
+        assert command(view) is None
+    assert plugin.parse_here(view, 0x10) is None
+    bn.queue_response("get_save_filename_input", "out.json")
+    assert plugin.export_metadata(view) is None
+    # a background task shows in the status bar from its construction: a refused command makes none
+    assert made == [] and sum("already running" in t for _l, t, _g in bn.LOG) == len(commands) + 2
+    plugin._RUNNING.clear()
+    assert plugin.recover_all(view).completed and made == ["RecoverTask"]
+
+
+def test_a_task_that_cannot_be_made_releases_the_view(monkeypatch):
+    view, _where = qt_view()
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("no task")
+
+    monkeypatch.setattr(plugin.RecoverTask, "__init__", broken)
+    with pytest.raises(RuntimeError):
+        plugin.recover_all(view)
+    assert not plugin._RUNNING
+
+
+def test_the_automatic_run_on_a_busy_view_only_logs():
+    view, _where = qt_view()
+    bn.Settings().set_bool("qt_meta.autoRun", True)
+    bn.STATE["ui"] = True
+    plugin._RUNNING.add(plugin._view_key(view))
+    plugin._on_initial_analysis(view)
+    assert bn.MESSAGES == []  # no message box from inside the analysis-completion event
+    assert any(level == "warn" and "already running" in t for level, t, _g in bn.LOG)
+    assert view.get_symbol_at(_where["counter"].record) is None
+    assert plugin.recover_all(view) is None and "already running" in bn.MESSAGES[-1][1]  # a command still says so
+
+
+def test_cancel_while_waiting_for_analysis():
+    view, where = qt_view()
+    entered, release, returned = threading.Event(), threading.Event(), threading.Event()
+    task = plugin.RecoverTask(view, "all")
+
+    def slow_analysis():
+        entered.set()
+        task.cancel()  # the user presses Cancel while Binary Ninja is still analyzing
+        release.wait(10)
+        returned.set()
+
+    view.update_analysis_and_wait = slow_analysis
+    try:
+        task.start()
+        # the task stopped waiting at once: the analysis it was waiting for is still running
+        assert entered.is_set() and not returned.is_set()
+        assert not task.completed and any(t == "cancelled" for _l, t, _g in bn.LOG)
+        assert view.get_function_at(where["signal"]).name.startswith("sub_")  # no method was named
+        assert view.get_symbol_at(where["counter"].record).name == "Counter::staticMetaObject"  # stage 1 stays
+    finally:
+        release.set()
+        returned.wait(10)  # let the helper thread end with the analysis it waited for
+
+
+def test_waiting_for_analysis_reports_its_failure():
+    view, _where = qt_view()
+
+    def failing():
+        raise RuntimeError("analysis aborted")
+
+    view.update_analysis_and_wait = failing
+    task = plugin.recover_all(view)
+    assert not task.completed and any("analysis aborted" in t for _l, t, _g in bn.LOG)
+    view, where = qt_view()
+    view.update_analysis_and_wait = None  # an API without it: the methods are still named
+    assert plugin.recover_all(view).completed
+    assert view.get_function_at(where["signal"]).name == "Counter::valueChanged"
+
+
+def test_cancel_while_reading_the_view(monkeypatch):
+    view, _where = qt_view()
+    assert len(view.segments) > 1
+    reads = []
+    original = adapter.view_symbols
+    monkeypatch.setattr(adapter, "view_symbols", lambda *a, **k: reads.append(1) or original(*a, **k))
+    bn.BackgroundTaskThread.cancel_after = 1  # cancelled once the first progress line is shown
+    task = plugin.recover_all(view)
+    assert not task.completed and any(t == "cancelled" for _l, t, _g in bn.LOG)
+    assert reads == []  # stopped between two segments, before the symbols were read
+    assert task.progress_history[1].startswith("Qt Metadata Recovery: Reading the view (segment 1/")
+
+
+def test_stages_report_their_progress():
+    view, _where = qt_view()
+    task = plugin.recover_all(view)
+    assert task.completed
+    history = task.progress_history
+    for text in ("Reading the view (segment 1/", "Reading qt_static_metacall (0/2)", "Naming methods (0/",
+                 "Matching SIGNAL()/SLOT() strings", "Annotating connections (0/"):
+        assert any(text in line for line in history), text
+    naming = next(i for i, line in enumerate(history) if "Naming methods" in line)
+    reading = next(i for i, line in enumerate(history) if "Reading qt_static_metacall" in line)
+    annotating = next(i for i, line in enumerate(history) if "Annotating connections" in line)
+    assert reading < naming < annotating
+
+
+def _shared_metacall_view(count: int = 40):
+    """``count`` classes whose meta objects all point at one qt_static_metacall."""
+    builder = ImageBuilder()
+    placed = [builder.add_class(FClass(f"W{i}", slots=[FMethod("run")]), 12) for i in range(count)]
+    shared = placed[0].static_metacall
+    for item in placed[1:]:
+        builder.set_pointer(item.record + 3 * builder.ptrsize, shared)  # the static_metacall field
+    target = builder.code(b"\x90" * 16)
+    view = view_from_image(builder.image(), builder.symbols)
+    func, (o, c, ident, a) = metacall_function(view, shared)
+    func.hlil_root = if_(eq(var(c), const(0)), switch(var(ident), [([0], call(target, var(o)))]))
+    return view, shared, target
+
+
+def test_a_shared_qt_static_metacall_is_read_once(monkeypatch):
+    view, shared, target = _shared_metacall_view()
+    reads = []
+    original = adapter.dispatch_cases
+    monkeypatch.setattr(adapter, "dispatch_cases", lambda func, *a, **k: reads.append(func.start) or
+                        original(func, *a, **k))
+    task = plugin.RecoverTask(view, "methods")
+    analysis = task._analysis(task.options)
+    assert len(analysis.md.classes) == 40 and {c.static_metacall for c in analysis.md.classes} == {shared}
+    bindings, _notes = plugin.find_bindings(task, analysis)
+    assert reads == [shared]  # was read once per class
+    assert bindings[target].member == "run"
+
+
+def test_finding_bindings_checks_cancel_before_every_class(monkeypatch):
+    view, shared, target = _shared_metacall_view()
+    task = plugin.RecoverTask(view, "methods")
+    analysis = task._analysis(task.options)
+    seen = []
+    original = adapter.dispatch_cases
+
+    def cancel_after_the_first(func, *args, **kwargs):
+        seen.append(func.start)
+        task.cancel()
+        return original(func, *args, **kwargs)
+
+    monkeypatch.setattr(adapter, "dispatch_cases", cancel_after_the_first)
+    with pytest.raises(AnalysisCancelled):
+        plugin.find_bindings(task, analysis)
+    assert seen == [shared]
+
+
+def test_an_unreadable_qt_static_metacall_leaves_its_functions_unnamed(monkeypatch):
+    view, shared, target = _shared_metacall_view(3)
+
+    def unreadable(*args, **kwargs):
+        raise RuntimeError("no IL")
+
+    monkeypatch.setattr(adapter, "dispatch_cases", unreadable)
+    task = plugin.name_methods(view)
+    assert task.completed and view.get_function_at(target) is None
+    assert any("was not read: no IL" in t for _l, t, _g in bn.LOG)

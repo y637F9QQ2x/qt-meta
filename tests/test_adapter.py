@@ -7,7 +7,7 @@ import pytest
 
 from qt_meta import bn_adapter as adapter
 from qt_meta.core.cgen import data_spans
-from qt_meta.core.connect import ConnectEdge, MethodRef, StringUse
+from qt_meta.core.connect import AddressUse, ConnectEdge, MethodRef, StringUse, pair_address_uses
 from qt_meta.core.errors import AnalysisCancelled
 from qt_meta.core.metacall import Binding, DispatchCase, EmitNote, bind_dispatch
 from qt_meta.core.metaobject import Layout
@@ -18,7 +18,7 @@ from qt_meta.core.signatures import parse_signal_slot
 
 from bnviews import (Op, block, call, const, eq, if_, metacall_function, node, set_activate, switch, symbol_address,
                      synthetic_view, var, view_from_fixture)
-from mocgen import ImageBuilder, sample_class
+from mocgen import FClass, FMethod, ImageBuilder, sample_class
 from qtfixtures import load
 
 
@@ -685,3 +685,226 @@ def test_mach_o_layout_with_tables_in_the_text_segment():
     assert [s.signature for s in strings] == ["valueChanged(int)"]
     summary = adapter.apply_metadata(view, md, adapter.ApplyOptions())
     assert summary.errors == 0 and view.get_symbol_at(placed.data).name == "qt_meta_data_Counter"
+
+
+# --------------------------------------------------------------------------- cancellation and progress
+
+
+def test_view_inputs_poll_cancellation_and_report_progress():
+    view = view_from_fixture(load("qt693-elf-x86_64"))
+    with pytest.raises(AnalysisCancelled):
+        adapter.view_inputs(view, cancelled=lambda: True)
+    messages = []
+    inputs = adapter.view_inputs(view, cancelled=lambda: False, progress=messages.append)
+    segments = len(view.segments)
+    assert [m for m in messages if m.startswith("Reading the view")] == [
+        f"Reading the view (segment {n}/{segments})" for n in range(1, segments + 1)]
+    assert inputs.image.regions and inputs.activate
+
+
+def test_large_segments_are_read_in_chunks(monkeypatch):
+    monkeypatch.setattr(adapter, "READ_CHUNK", 16)
+    data = bytes(range(256)) * 2
+    view = bn.BinaryView(data, start=0x1000, segments=[bn.Segment(0x1000, len(data), bn.SegmentFlag.SegmentReadable)])
+    lengths = []
+    original = view.read
+
+    def recording(addr, length):
+        lengths.append(length)
+        return original(addr, length)
+
+    view.read = recording
+    polls = []
+    image = adapter.image_from_view(view, cancelled=lambda: bool(polls.append(1)))
+    assert image.regions[0].data == data and max(lengths) == 16 and len(lengths) == len(data) // 16
+    assert len(polls) >= len(data) // 16  # polled between the chunks of the segment
+    polls.clear()
+    with pytest.raises(AnalysisCancelled):
+        adapter.image_from_view(view, cancelled=lambda: bool(polls.append(1)) or len(polls) > 5)
+    assert len(polls) == 6  # stopped in the middle of the segment
+    view.read = lambda addr, length: original(addr, length) if addr < 0x1000 + 64 else b""
+    assert adapter.image_from_view(view).regions[0].data == data[:64]  # a short read ends the bytes
+
+
+def test_view_symbols_poll_cancellation(monkeypatch):
+    monkeypatch.setattr(adapter, "POLL_SYMBOLS", 8)
+    view = bn.BinaryView(b"")
+    for index in range(100):
+        view.define_auto_symbol(bn.CoreSymbol(bn.SymbolType.DataSymbol, 0x10 + index, f"symbol{index}"))
+    polls = []
+    with pytest.raises(AnalysisCancelled):
+        adapter.view_symbols(view, cancelled=lambda: bool(polls.append(1)) or len(polls) > 3)
+    assert len(polls) == 4
+    messages = []
+    adapter.view_symbols(view, progress=messages.append)
+    assert messages[:2] == ["Reading symbols (8)", "Reading symbols (16)"] and len(messages) == 12
+
+
+def test_dispatch_walk_is_bounded_and_cancellable(monkeypatch):
+    view, builder, counter, display, activate, _s, _t, code = synthetic_view()
+    func, (o, c, ident, a) = metacall_function(view, counter.static_metacall)
+    cases = [([k], block(call(code[k % 8], var(o)))) for k in range(400)]
+    func.hlil_root = block(if_(eq(var(c), const(0)), switch(var(ident), cases)))
+    internal = adapter.is_internal_function(view)
+    visited = []
+    original = adapter._children
+    monkeypatch.setattr(adapter, "_children", lambda instr: visited.append(1) or original(instr))
+    assert len(adapter.dispatch_cases(func, internal)) == 400
+    full = len(visited)
+    cap = full * 3 // 4  # the search for copies of _c and _id reads the whole tree first, then the cases
+    monkeypatch.setattr(adapter, "MAX_DISPATCH_NODES", cap)
+    visited.clear()
+    bounded = adapter.dispatch_cases(func, internal)
+    assert len(visited) <= cap and 0 < len(bounded) < 400  # every pass shares one allowance
+    monkeypatch.setattr(adapter, "MAX_DISPATCH_NODES", full)
+    complete = adapter.dispatch_cases(func, internal)
+    assert all(case in complete for case in bounded if case.callees) and len(complete) == 400
+    assert any(level == "warn" and "the walk stopped" in t for level, t, _g in bn.LOG)
+    monkeypatch.setattr(adapter, "POLL_NODES", 16)
+    polls = []
+    with pytest.raises(AnalysisCancelled):
+        adapter.dispatch_cases(func, internal, cancelled=lambda: bool(polls.append(1)) or len(polls) > 3)
+    assert len(polls) == 4  # polled every 16 instructions
+
+
+def test_a_dispatch_walk_cut_short_warns_and_a_complete_one_does_not(monkeypatch):
+    # the walk limit drops the cases after it, so the user must see it: a warning (shown by default), not a debug line
+    view, builder, counter, display, activate, _s, _t, code = synthetic_view()
+    func, (o, c, ident, a) = metacall_function(view, counter.static_metacall)
+    func.hlil_root = block(if_(eq(var(c), const(0)), switch(var(ident), [([k], block(call(code[k % 8], var(o))))
+                                                                         for k in range(40)])))
+    internal = adapter.is_internal_function(view)
+    walks = []
+
+    class Recording(adapter._Walk):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            walks.append(self)
+
+    monkeypatch.setattr(adapter, "_Walk", Recording)
+    complete = adapter.dispatch_cases(func, internal)
+    used = walks[-1].visited
+    assert len(complete) == 40 and not walks[-1].stopped
+
+    def walk_warnings() -> list:
+        return [(level, t) for level, t, _g in bn.LOG if "the walk stopped" in t]
+
+    monkeypatch.setattr(adapter, "MAX_DISPATCH_NODES", used)  # exactly enough: every case read, nothing to report
+    bn.LOG.clear()
+    assert adapter.dispatch_cases(func, internal) == complete and not walks[-1].stopped
+    assert walk_warnings() == []
+    for limit in (used - 1, used // 2):  # one instruction short, and half the function
+        monkeypatch.setattr(adapter, "MAX_DISPATCH_NODES", limit)
+        bn.LOG.clear()
+        cut = adapter.dispatch_cases(func, internal)
+        assert walks[-1].stopped and all(case in complete for case in cut if case.callees)
+        assert walk_warnings() == [("warn", f"qt_static_metacall at {func.start:#x}: the walk stopped after {limit} "
+                                            "IL instructions; the methods of the cases after that point are not named")]
+    assert len(cut) < 40  # half the function: the later cases are dropped, and the warning says so
+
+
+def test_apply_bindings_and_connections_report_progress():
+    view, builder, counter, display, activate, signal_string, slot_string, code = synthetic_view()
+    inputs, md = analyzed(view)
+    cls = md.find("Counter")
+    bindings = {code[i]: Binding(code[i], "Counter", "slot", "setValue", "medium", "case", cls.moc.methods[3],
+                                 class_address=cls.address) for i in range(3)}
+    messages = []
+    adapter.apply_bindings(view, md, bindings, adapter.ApplyOptions(), adapter.ApplySummary(),
+                           progress=messages.append)
+    assert messages == ["Naming methods (0/3)"]
+    view.add_fake_function(code[4])
+    edges = [ConnectEdge("string", code[4], code[4] + 4 * i, "SIGNAL(a())", "SLOT(b())") for i in range(300)]
+    notes = [EmitNote(code[4], code[4] + 0x800, "Counter", "valueChanged(int)")]
+    unpaired = [StringUse(code[4], code[4] + 0x900, parse_signal_slot(b"1show(int)", slot_string))]
+    messages.clear()
+    adapter.apply_connections(view, edges, notes, {}, {}, adapter.ApplySummary(), string_only=unpaired,
+                              progress=messages.append)
+    assert messages == ["Annotating connections (0/302)", "Annotating connections (256/302)"]
+
+
+def test_apply_bindings_builds_the_enum_lookup_once_per_class(monkeypatch):
+    view, builder, counter, display, activate, _s, _t, code = synthetic_view()
+    inputs, md = analyzed(view)
+    cls = md.find("Counter")
+    built = []
+    original = adapter.class_enum_types
+    monkeypatch.setattr(adapter, "class_enum_types", lambda c: built.append(c.address) or original(c))
+    bindings = {code[i]: Binding(code[i], "Counter", "slot", "setValue", "medium", "case", cls.moc.methods[3],
+                                 class_address=cls.address) for i in range(6)}
+    summary = adapter.ApplySummary()
+    adapter.apply_bindings(view, md, bindings, adapter.ApplyOptions(), summary)
+    assert built == [cls.address] and summary.functions_typed == 6
+
+
+# --------------------------------------------------------------------------- method references
+
+
+def test_method_refs_describe_a_function_by_its_full_method():
+    builder = ImageBuilder()
+    builder.add_class(FClass("C", signals=[FMethod("valueChanged", params=[("int", "v")]),
+                                           FMethod("valueChanged", cloned=True)],
+                             slots=[FMethod("onValue", params=[("int", "v")])]), 12)
+    md = analyze_image(builder.image())
+    cls = md.classes[0]
+    signal, clone, slot = cls.moc.methods
+    assert clone.cloned and not signal.cloned
+    for address in (cls.address, None):
+        key = address if address is not None else "C"
+        bindings = {0x5000: Binding(0x5000, "C", "signal", "valueChanged", "high", "activate", signal,
+                                    class_address=address),
+                    0x6000: Binding(0x6000, "C", "slot", "onValue", "medium", "case 2", slot, class_address=address)}
+        functions = adapter.method_functions(bindings, md)
+        assert functions == {(key, 0): 0x5000, (key, 1): 0x5000, (key, 2): 0x6000}
+        refs = adapter.method_refs(md, functions)
+        assert refs[0x5000] == MethodRef("C", 0, "signal", "valueChanged(int)")  # the method, not its clone
+        assert refs[0x5000].class_address == address
+        [edge] = pair_address_uses([AddressUse(0x9000, 0x9010, 0x5000), AddressUse(0x9000, 0x9018, 0x6000)], refs)
+        assert edge.describe() == "connect (pointer to member): C::valueChanged(int) -> C::onValue(int)"
+    assert adapter.method_refs(md, {("C", 1): 0x5000, ("C", 0): 0x5000})[0x5000].index == 0  # in any order
+    assert adapter.method_refs(md, {("C", 1): 0x7000})[0x7000].signature == "valueChanged()"  # a clone alone
+
+
+# --------------------------------------------------------------------------- comments and types
+
+
+def test_remove_comments_leaves_comments_without_plugin_lines_untouched():
+    view, builder, counter, display, activate, _s, _t, code = synthetic_view()
+    func = view.add_fake_function(code[0])
+    mention = "check the [qt-meta] output\r\nsecond line"
+    view.set_comment_at(counter.record, mention)
+    func.set_comment_at(code[0], "line1\r\nline2\u2028x\n[qt-meta] emit x\n")
+    func.set_comment_at(code[0] + 4, "  [qt-meta] indented: user text\n")
+    written = []
+    original = view.set_comment_at
+
+    def recording(addr, text):
+        written.append(addr)
+        original(addr, text)
+
+    view.set_comment_at = recording
+    assert adapter.remove_comments(view) == 1
+    assert written == [] and view.comments[counter.record] == mention
+    assert func.comments[code[0]] == "line1\r\nline2\u2028x\n"
+    assert func.comments[code[0] + 4] == "  [qt-meta] indented: user text\n"
+
+
+def test_unparsable_moc_types_leave_the_labels_and_comments():
+    view = view_from_fixture(load("qt693-elf-x86_64"))
+    inputs, md = analyzed(view)
+
+    def refuse(source, options=None, include_dirs=None, import_dependencies=True):
+        raise SyntaxError("no platform to parse types for")
+
+    view.parse_types_from_string = refuse
+    summary = adapter.apply_metadata(view, md, adapter.ApplyOptions())
+    counter = md.find("Counter")
+    assert summary.errors >= 1 and not summary.cancelled and not summary.reverted and view.reverted == 0
+    assert summary.types_defined == 0 and summary.helper_types == []
+    assert view.get_symbol_at(counter.address).name == "Counter::staticMetaObject"
+    assert "Q_OBJECT Counter" in view.get_comment_at(counter.address)
+    assert view.get_function_at(counter.static_metacall).name == "Counter::qt_static_metacall"
+    assert view.get_data_var_at(counter.address) is None  # the meta object stays untyped
+    assert any("could not parse the moc types" in t for _l, t, _g in bn.LOG)
+    stored = view.query_metadata(adapter.METADATA_KEY)
+    assert stored["classes"] == 6 and stored["types_defined"] == []

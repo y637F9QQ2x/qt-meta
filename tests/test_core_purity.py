@@ -158,3 +158,72 @@ def test_no_invisible_or_bidi_characters_in_sources(path):
     text = path.read_text(encoding="utf-8")
     bad = [(i, hex(ord(c))) for i, c in enumerate(text) if unicodedata.category(c) == "Cf"]
     assert not bad, bad
+
+
+#: The clocks of the ``time`` module an elapsed-time check reads.
+CLOCKS = {"time", "time_ns", "monotonic", "monotonic_ns", "perf_counter", "perf_counter_ns", "process_time",
+          "process_time_ns", "thread_time", "thread_time_ns"}
+
+
+def _reads_clock(node, clocks) -> bool:
+    """``node`` calls a clock (``time.perf_counter()``, or a clock imported by name) or uses a name set from one."""
+    for item in ast.walk(node):
+        if isinstance(item, ast.Call):
+            func = item.func
+            if (isinstance(func, ast.Attribute) and func.attr in CLOCKS and isinstance(func.value, ast.Name)
+                    and func.value.id == "time"):
+                return True
+            if isinstance(func, ast.Name) and func.id in clocks:
+                return True
+        if isinstance(item, ast.Name) and item.id in clocks:
+            return True
+    return False
+
+
+def _perf_gated(test) -> bool:
+    """``test`` (an ``if`` condition) reads the opt-in variable ``QT_META_PERF`` (or a ``PERF`` flag set from it)."""
+    return any((isinstance(item, ast.Name) and "PERF" in item.id) or
+               (isinstance(item, ast.Constant) and item.value == "QT_META_PERF") for item in ast.walk(test))
+
+
+@pytest.mark.parametrize("path", TESTS, ids=lambda p: str(p.relative_to(ROOT)))
+def test_elapsed_time_assertions_are_opt_in(path):
+    """No elapsed-time assertion runs in the default suite: each one sits under ``if PERF`` (``QT_META_PERF``).
+
+    GitHub's shared runners under coverage are several times slower than a
+    workstation, so a fixed number of seconds fails correct code there; the
+    default suite asserts the work bounds functionally instead.
+    """
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    clocks = {alias.asname or alias.name for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and
+              node.module == "time" for alias in node.names if alias.name in CLOCKS}
+    changed = True
+    while changed:  # the names that hold a clock reading or a difference of readings
+        changed = False
+        for node in ast.walk(tree):
+            if (isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)) and node.value is not None
+                    and _reads_clock(node.value, clocks)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
+                    for name in ast.walk(target):
+                        if isinstance(name, ast.Name) and name.id not in clocks:
+                            clocks.add(name.id)
+                            changed = True
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    ungated = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assert) or not _reads_clock(node.test, clocks):
+            continue
+        current, gated = node, False
+        while current in parents and not gated:
+            parent = parents[current]
+            gated = isinstance(parent, ast.If) and current in parent.body and _perf_gated(parent.test)
+            current = parent
+        if not gated:
+            ungated.append(node.lineno)
+    assert not ungated, f"elapsed-time assertions outside an `if PERF:` gate at lines {ungated}"
+
+
+def test_the_opt_in_timing_variable_is_documented():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "| `QT_META_PERF` |" in readme

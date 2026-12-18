@@ -13,12 +13,12 @@ from .core.cgen import data_spans, type_source
 from .core.connect import MAX_CANDIDATES, AddressUse, ConnectEdge, MethodRef, StringUse
 from .core.errors import AnalysisCancelled
 from .core.memory import MemoryImage, Region
-from .core.metacall import (Abi, ActivateCall, Binding, DispatchCase, EmitNote, enum_type_map, method_prototype,
-                            static_metacall_prototype)
+from .core.metacall import (Abi, ActivateCall, Binding, DispatchCase, EmitNote, class_enum_types, enum_type_map,
+                            method_prototype, static_metacall_prototype)
 from .core.metaobject import Layout
 from .core.model import EXTERNAL, INTERNAL, MAX_NAME_CHARS, NONE, RUNTIME, QtClass, QtMetadata, clip_name
 from .core.recover import AnalysisOptions, layouts_for_format
-from .core.report import COMMENT_PREFIX, class_comment, merge_comment, metadata_summary, strip_comment
+from .core.report import class_comment, has_plugin_lines, merge_comment, metadata_summary, strip_comment
 from .core.resolve import Resolver
 from .core.signatures import SignalSlotString, find_signal_slot_strings
 from .core.strings import QT5
@@ -43,6 +43,10 @@ STATE_VERSION = 1
 LEGACY_KEY = "qt_meta"
 METADATA_KEY = STATE_KEY
 MAX_IMAGE_BYTES = 1 << 31
+#: Bytes read from the view at a time (cancellation is checked between the reads of a large segment).
+READ_CHUNK = 1 << 26
+#: Symbols read between two cancellation checks.
+POLL_SYMBOLS = 4096
 MAX_LOGGED_ERRORS = 20
 #: Instructions before a store that may load the value stored (dynamic initializers).
 STORE_WINDOW = 4
@@ -142,12 +146,33 @@ def view_abi(bv, symbols: Optional[SymbolTable] = None) -> Abi:
                long_size=4 if windows or ptrsize == 4 else 8, indirect_result_register=arch == "aarch64")
 
 
-def image_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES) -> MemoryImage:
+def _read(bv, start: int, length: int, cancelled: Cancelled) -> bytes:
+    """``length`` bytes at ``start``, read :data:`READ_CHUNK` bytes at a time (polling ``cancelled`` between reads).
+
+    A short read ends the bytes, as one read of the whole range would.
+    """
+    if length <= READ_CHUNK:
+        return bytes(bv.read(start, length) or b"")
+    parts: List[bytes] = []
+    for offset in range(0, length, READ_CHUNK):
+        _check_cancel(cancelled)
+        wanted = min(READ_CHUNK, length - offset)
+        part = bytes(bv.read(start + offset, wanted) or b"")
+        parts.append(part)
+        if len(part) < wanted:
+            break
+    return b"".join(parts)
+
+
+def image_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES, *, cancelled: Cancelled = None,
+                    progress: Progress = None) -> MemoryImage:
     """Read every segment of ``bv`` (the whole view when it has none) into a :class:`MemoryImage`.
 
     Only the file-backed start of a segment is read (its ``data_length``): the
     zero-filled tail of a ``.bss``-like segment holds no moc tables, records or
     pointer slots, and reading it could make a tiny file cost gigabytes.
+    ``cancelled`` is polled before each segment and between the chunks of a
+    large one (raising :class:`AnalysisCancelled`); ``progress`` gets a line per segment.
     """
     ptrsize, big_endian = view_arch(bv)
     regions: List[Region] = []
@@ -157,7 +182,10 @@ def image_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES) -> MemoryImage:
               bool(getattr(s, "executable", False)), getattr(s, "data_length", None)) for s in segments]
     if not spans:
         spans = [(bv.start, bv.end, True, True, False, None)]
-    for start, end, readable, writable, executable, backed in spans:
+    for number, (start, end, readable, writable, executable, backed) in enumerate(spans):
+        _check_cancel(cancelled)
+        if progress is not None:
+            progress(f"Reading the view (segment {number + 1}/{len(spans)})")
         length = end - start
         if isinstance(backed, int) and not isinstance(backed, bool) and 0 <= backed < length:
             length = backed
@@ -166,9 +194,9 @@ def image_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES) -> MemoryImage:
         if total + length > max_bytes:
             log("warn", f"view is larger than {max_bytes:#x} bytes; the segment at {start:#x} is not searched")
             continue
-        data = bv.read(start, length) or b""
+        data = _read(bv, start, length, cancelled)
         total += len(data)
-        regions.append(Region(start, bytes(data), "", readable, writable, executable))
+        regions.append(Region(start, data, "", readable, writable, executable))
     return MemoryImage(regions, ptrsize=ptrsize, big_endian=big_endian)
 
 
@@ -212,11 +240,19 @@ def _all_symbols(bv) -> Iterator:
         yield from (symbols if isinstance(symbols, list) else [symbols])
 
 
-def view_symbols(bv) -> Tuple[SymbolTable, List[int]]:
-    """The symbols that name meta objects, and the addresses of ``QMetaObject::activate``."""
+def view_symbols(bv, *, cancelled: Cancelled = None, progress: Progress = None) -> Tuple[SymbolTable, List[int]]:
+    """The symbols that name meta objects, and the addresses of ``QMetaObject::activate``.
+
+    ``cancelled`` is polled every :data:`POLL_SYMBOLS` symbols (raising
+    :class:`AnalysisCancelled`), and ``progress`` gets the count read so far.
+    """
     wanted: List[Symbol] = []
     activate: List[int] = []
-    for symbol in _all_symbols(bv):
+    for count, symbol in enumerate(_all_symbols(bv)):
+        if not count % POLL_SYMBOLS:
+            _check_cancel(cancelled)
+            if progress is not None and count:
+                progress(f"Reading symbols ({count})")
         kind = _SYMBOL_KINDS.get(getattr(getattr(symbol, "type", None), "name", ""), DATA)
         names = {str(getattr(symbol, attr, "") or "") for attr in ("raw_name", "full_name", "name")}
         address = getattr(symbol, "address", None)
@@ -242,9 +278,11 @@ class ViewInputs:
     activate: List[int] = field(default_factory=list)
 
 
-def view_inputs(bv, *, scan: bool = True, max_classes: int = 50_000) -> ViewInputs:
-    image = image_from_view(bv)
-    symbols, activate = view_symbols(bv)
+def view_inputs(bv, *, scan: bool = True, max_classes: int = 50_000, cancelled: Cancelled = None,
+                progress: Progress = None) -> ViewInputs:
+    """The core inputs of ``bv`` (``cancelled`` and ``progress``: see :func:`image_from_view` and :func:`view_symbols`)."""
+    image = image_from_view(bv, cancelled=cancelled, progress=progress)
+    symbols, activate = view_symbols(bv, cancelled=cancelled, progress=progress)
     options = AnalysisOptions(scan=scan, layouts=layouts_for_format(view_format(bv)), max_classes=max_classes,
                               runtime_links=is_windows(bv))
     return ViewInputs(image, symbols, scan_ranges(bv), options, arch_name(bv), activate)
@@ -331,15 +369,42 @@ def _is_var(instr, names) -> bool:
     return bool(names) and _op(instr) == "HLIL_VAR" and getattr(instr, "var", None) in names
 
 
-def _copies(root, var) -> List:
-    """``var`` and the variables HLIL copies it into (``x = var``, ``int32_t y = x``), at most 16."""
-    names = [var] if var is not None else []
-    if not names:
-        return names
-    assignments = []
+#: HLIL instructions one ``qt_static_metacall`` walk visits at most, over all its passes.
+MAX_DISPATCH_NODES = 300_000
+#: Of those, the instructions the search for copies of ``_c`` and ``_id`` visits at most.
+MAX_COPY_NODES = 100_000
+#: Instructions an IL walk visits between two cancellation checks.
+POLL_NODES = 4096
+
+
+class _Walk:
+    """The instructions one IL walk may still visit (its passes share them), polling cancellation as it goes."""
+
+    def __init__(self, limit: int, cancelled: Cancelled = None) -> None:
+        self.left = limit
+        self.visited = 0
+        self.cancelled = cancelled
+        #: True once an instruction was left unread because the limit was reached.
+        self.stopped = False
+
+    def step(self) -> bool:
+        """Count one instruction; False once the walk visited its limit (:class:`AnalysisCancelled` when cancelled)."""
+        if self.left <= 0:
+            self.stopped = True
+            return False
+        self.left -= 1
+        self.visited += 1
+        if not self.visited % POLL_NODES:
+            _check_cancel(self.cancelled)
+        return True
+
+
+def _assignments(root, walk: _Walk, limit: int = MAX_COPY_NODES) -> List[Tuple[object, object]]:
+    """``(variable, value)`` of the assignments under ``root`` (at most ``limit`` instructions visited)."""
+    assignments: List[Tuple[object, object]] = []
     stack = [root]
     seen = 0
-    while stack and seen < 100_000:
+    while stack and seen < limit and walk.step():
         instr = stack.pop()
         seen += 1
         op = _op(instr)
@@ -348,6 +413,19 @@ def _copies(root, var) -> List:
         elif op == "HLIL_ASSIGN" and _op(getattr(instr, "dest", None)) == "HLIL_VAR":
             assignments.append((instr.dest.var, getattr(instr, "src", None)))
         stack.extend(_children(instr))
+    return assignments
+
+
+def _copies(root, var, assignments: Optional[Sequence[Tuple[object, object]]] = None) -> List:
+    """``var`` and the variables HLIL copies it into (``x = var``, ``int32_t y = x``), at most 16.
+
+    ``assignments`` (from :func:`_assignments`) saves a walk when several variables are followed.
+    """
+    names = [var] if var is not None else []
+    if not names:
+        return names
+    if assignments is None:
+        assignments = _assignments(root, _Walk(MAX_COPY_NODES))
     changed = True
     while changed and len(names) < 16:
         changed = False
@@ -392,10 +470,12 @@ def _constant_arguments(call) -> bool:
     return bool(params) and all(_constant(param) is not None for param in params)
 
 
-def _callees(body, is_internal: Callable[[int], bool]) -> Tuple[int, ...]:
+def _callees(body, is_internal: Callable[[int], bool], walk: Optional[_Walk] = None) -> Tuple[int, ...]:
+    """The functions of the binary that ``body`` calls, in order (``walk`` bounds the instructions visited)."""
+    walk = walk if walk is not None else _Walk(MAX_DISPATCH_NODES)
     out: List[int] = []
     stack = [body]
-    while stack:
+    while stack and walk.step():
         instr = stack.pop()
         if _op(instr) in ("HLIL_CALL", "HLIL_TAILCALL"):
             dest = getattr(instr, "dest", None)
@@ -406,24 +486,31 @@ def _callees(body, is_internal: Callable[[int], bool]) -> Tuple[int, ...]:
     return tuple(out)
 
 
-def dispatch_cases(func, is_internal: Callable[[int], bool]) -> List[DispatchCase]:
+def dispatch_cases(func, is_internal: Callable[[int], bool], *, cancelled: Cancelled = None) -> List[DispatchCase]:
     """The switch cases of a ``qt_static_metacall`` (from its High Level IL).
 
     ``_c`` and ``_id`` are the second and third parameters (or variables
     HLIL copied them into); a case is a ``switch (_id)`` case or an
     ``if (_id == k)`` branch, and its call is the value ``_c`` was compared
-    with on the way there (``None`` when unknown).
+    with on the way there (``None`` when unknown).  The passes over the IL
+    share one allowance of :data:`MAX_DISPATCH_NODES` instructions, and
+    ``cancelled`` is polled every :data:`POLL_NODES` of them (raising
+    :class:`AnalysisCancelled`).
     """
     hlil = getattr(func, "hlil", None)
     root = getattr(hlil, "root", None) if hlil is not None else None
     if root is None:
         return []
+    walk = _Walk(MAX_DISPATCH_NODES, cancelled)
     params = list(getattr(func, "parameter_vars", None) or [])
-    c_var = _copies(root, params[1] if len(params) > 1 else None)
-    id_var = _copies(root, params[2] if len(params) > 2 else None)
+    c_param = params[1] if len(params) > 1 else None
+    id_param = params[2] if len(params) > 2 else None
+    assignments = _assignments(root, walk) if c_param is not None or id_param is not None else []
+    c_var = _copies(root, c_param, assignments)
+    id_var = _copies(root, id_param, assignments)
     cases: List[DispatchCase] = []
     stack: List[Tuple[object, Optional[int], int]] = [(root, None, 0)]
-    while stack:
+    while stack and walk.step():
         instr, call, depth = stack.pop()
         if depth > 256:
             continue
@@ -437,17 +524,25 @@ def dispatch_cases(func, is_internal: Callable[[int], bool]) -> List[DispatchCas
         elif on_id is not None:
             k, equal = on_id
             taken, other = (instr.true, instr.false) if equal else (instr.false, instr.true)
-            cases.append(DispatchCase(call, k, _callees(taken, is_internal)))
+            cases.append(DispatchCase(call, k, _callees(taken, is_internal, walk)))
             work = [(other, call)]
         elif op == "HLIL_SWITCH" and _is_var(instr.condition, c_var):
             work = [(case.body, _constant(value)) for case in instr.cases for value in case.values]
         elif op == "HLIL_SWITCH" and _is_var(instr.condition, id_var):
             for case in instr.cases:
-                callees = _callees(case.body, is_internal)
+                if walk.left <= 0:
+                    walk.stopped = True
+                    break  # the cases after the allowance are not read (nor listed without their calls)
+                callees = _callees(case.body, is_internal, walk)
                 cases.extend(DispatchCase(call, k, callees) for k in map(_constant, case.values) if k is not None)
         else:
             work = [(child, call) for child in _children(instr)]
         stack.extend((item, value, depth + 1) for item, value in reversed(work))
+    if walk.stopped:
+        start = getattr(func, "start", None)
+        where = f" at {start:#x}" if isinstance(start, int) else ""
+        log("warn", f"qt_static_metacall{where}: the walk stopped after {MAX_DISPATCH_NODES} IL instructions; "
+                    "the methods of the cases after that point are not named")
     return cases
 
 
@@ -776,7 +871,8 @@ def define_qt_types(bv, md: QtMetadata, summary: ApplySummary) -> str:
     ``QtMetaObject``, and an existing ``QByteArrayData``, ``QMetaObjectCall``
     or ``QtMoc*`` type is left as it is.  The forward declaration of
     ``QObject`` is never defined.  The names defined are recorded in
-    ``summary.helper_types``.
+    ``summary.helper_types``.  When Binary Ninja cannot parse the types, the
+    error is counted and logged and ``""`` is returned (nothing is typed).
     """
     if not md.classes:
         return ""
@@ -788,7 +884,12 @@ def define_qt_types(bv, md: QtMetadata, summary: ApplySummary) -> str:
     if existing is not None and name not in ours:
         name = "QtMetaObject"
     source = type_source(cls.layout, md.ptrsize, meta_object=name, qt_major=cls.qt_major)
-    parsed = bv.parse_types_from_string(source)
+    try:
+        parsed = bv.parse_types_from_string(source)
+    except Exception as exc:  # e.g. SyntaxError on a view without a platform: the labels and comments still apply
+        _error(summary, f"could not parse the moc types: {exc}")
+        summary.helper_types = []
+        return ""  # no type of this run: the meta objects stay untyped and the stored type names are kept
     defined: List[str] = []
     for type_name, type_obj in dict(getattr(parsed, "types", None) or {}).items():
         text = str(type_name)
@@ -837,7 +938,8 @@ def _label_class(bv, cls: QtClass, meta_type: str, types: _Types, options: Apply
             _name_data(bv, record.stringdata, f"qt_meta_stringdata_{ident}", summary)
             _name_data(bv, record.data, f"qt_meta_data_{ident}", summary)
     if options.type_tables:
-        _define_var(bv, record.address, types.get(f"struct {meta_type}"), summary)
+        if meta_type:
+            _define_var(bv, record.address, types.get(f"struct {meta_type}"), summary)
         header = "QByteArrayData" if strings.kind == QT5 else "QtMocString"
         _define_var(bv, strings.address, types.array(f"struct {header}", len(strings)), summary)
         size = strings.chars_end - strings.chars_start
@@ -1003,16 +1105,24 @@ def _load_state(bv) -> Dict[str, list]:
 
 
 def apply_bindings(bv, md: QtMetadata, bindings: Dict[int, Binding], options: ApplyOptions,
-                   summary: ApplySummary, *, cancelled: Cancelled = None, abi: Optional[Abi] = None) -> None:
-    """Name (and, where unambiguous, type) every function a binding identifies (``abi``: see :func:`view_abi`)."""
+                   summary: ApplySummary, *, cancelled: Cancelled = None, abi: Optional[Abi] = None,
+                   progress: Progress = None) -> None:
+    """Name (and, where unambiguous, type) every function a binding identifies (``abi``: see :func:`view_abi`).
+
+    ``cancelled`` is polled and ``progress`` told the count every 256 bindings.
+    """
     abi = abi if abi is not None else view_abi(bv)
     enums = enum_type_map(md.classes)
+    class_enums: Dict[int, Dict[str, Optional[str]]] = {}  # per class, built once for all its methods
     classes = md.by_name
     by_address = md.by_address
+    ordered = sorted(bindings.items())
     with _undo_group(bv):
-        for index, (addr, binding) in enumerate(sorted(bindings.items())):
+        for index, (addr, binding) in enumerate(ordered):
             if not index % 256:
                 _check_cancel(cancelled)
+                if progress is not None:
+                    progress(f"Naming methods ({index}/{len(ordered)})")
             segment = bv.get_segment_at(addr)
             if segment is None or not getattr(segment, "executable", False):
                 continue
@@ -1028,7 +1138,10 @@ def apply_bindings(bv, md: QtMetadata, bindings: Dict[int, Binding], options: Ap
                     classes.get(binding.class_name)
                 if options.type_methods and func is not None and binding.method is not None and cls is not None and \
                         plausible:
-                    prototype = method_prototype(cls, binding.method, abi, enums)
+                    local = class_enums.get(cls.address)
+                    if local is None:
+                        local = class_enums[cls.address] = class_enum_types(cls)
+                    prototype = method_prototype(cls, binding.method, abi, enums, local)
                     if prototype is not None:
                         _set_type(bv, func, prototype, summary)
             except AnalysisCancelled:
@@ -1040,7 +1153,7 @@ def apply_bindings(bv, md: QtMetadata, bindings: Dict[int, Binding], options: Ap
 def apply_connections(bv, edges: Sequence[ConnectEdge], notes: Sequence[EmitNote],
                       functions: Mapping[MethodKey, int], signal_sites: Dict[int, int],
                       summary: ApplySummary, *, string_only: Sequence[StringUse] = (),
-                      cancelled: Cancelled = None) -> None:
+                      cancelled: Cancelled = None, progress: Progress = None) -> None:
     """Comment connect sites and emits, and add cross-references for the connections.
 
     ``functions`` maps ``(class, method index)`` (see :func:`method_functions`) to the method's
@@ -1049,13 +1162,24 @@ def apply_connections(bv, edges: Sequence[ConnectEdge], notes: Sequence[EmitNote
     reference from the signal's activate call to the slot (so the slot's
     callers show the signals that reach it), and the connect site gets
     references to both functions (unless a side is ambiguous: more than
-    ``MAX_CANDIDATES`` candidates).  ``cancelled`` is polled every 256 edges;
-    a cancelled run raises :class:`AnalysisCancelled` and reverts its changes.
+    ``MAX_CANDIDATES`` candidates).  ``cancelled`` is polled, and ``progress``
+    told the count, every 256 items (edges, then string uses and emits); a
+    cancelled run raises :class:`AnalysisCancelled` and reverts its changes.
     """
+    total = len(edges) + len(string_only) + len(notes)
+    done = 0
+
+    def step() -> None:
+        nonlocal done
+        if not done % 256:
+            _check_cancel(cancelled)
+            if progress is not None:
+                progress(f"Annotating connections ({done}/{total})")
+        done += 1
+
     with _undo_group(bv):
-        for index, edge in enumerate(edges):
-            if not index % 256:
-                _check_cancel(cancelled)
+        for edge in edges:
+            step()
             func = bv.get_function_at(edge.function)
             if func is None:
                 continue
@@ -1079,10 +1203,12 @@ def apply_connections(bv, edges: Sequence[ConnectEdge], notes: Sequence[EmitNote
             except Exception as exc:
                 _error(summary, f"could not annotate the connection at {edge.site:#x}: {exc}")
         for use in string_only:
+            step()
             func = bv.get_function_at(use.function)
             if func is not None:
                 _set_comment(bv, use.site, [f"uses {use.string.text}"], summary, func)
         for note in notes:
+            step()
             func = bv.get_function_at(note.function)
             if func is not None:
                 _set_comment(bv, note.site, [note.text], summary, func)
@@ -1093,11 +1219,9 @@ def remove_comments(bv, *, progress: Progress = None, cancelled: Cancelled = Non
     count = 0
     with _undo_group(bv):
         for addr, text in dict(getattr(bv, "address_comments", None) or {}).items():
-            if COMMENT_PREFIX in (text or ""):
-                stripped = strip_comment(text)
-                if stripped != text:
-                    bv.set_comment_at(addr, stripped)
-                    count += 1
+            if has_plugin_lines(text):  # a comment that only mentions [qt-meta] is left as it is
+                bv.set_comment_at(addr, strip_comment(text))
+                count += 1
         functions = list(getattr(bv, "functions", None) or [])
         for index, func in enumerate(functions):
             if not index % 2048:
@@ -1105,11 +1229,9 @@ def remove_comments(bv, *, progress: Progress = None, cancelled: Cancelled = Non
                 if progress is not None and index:
                     progress(f"Removing comments ({index}/{len(functions)} functions)")
             for addr, text in dict(getattr(func, "comments", None) or {}).items():
-                if COMMENT_PREFIX in (text or ""):
-                    stripped = strip_comment(text)
-                    if stripped != text:
-                        func.set_comment_at(addr, stripped)
-                        count += 1
+                if has_plugin_lines(text):
+                    func.set_comment_at(addr, strip_comment(text))
+                    count += 1
     return count
 
 
@@ -1172,14 +1294,23 @@ def method_functions(bindings: Dict[int, Binding], md: Optional[QtMetadata] = No
 
 
 def method_refs(md: QtMetadata, functions: Dict[MethodKey, int]) -> Dict[int, MethodRef]:
-    """``{function: MethodRef}`` for the method functions."""
+    """``{function: MethodRef}`` for the method functions.
+
+    A function that is a method and its default-argument clones (see
+    :func:`method_functions`) is described by the method itself, with its
+    full signature; only a function known through clones alone gets a clone.
+    """
     out: Dict[int, MethodRef] = {}
+    full: Set[int] = set()  # functions described by a method that is not a clone
     classes = md.by_name
     by_address = md.by_address
     for (key, index), addr in functions.items():
         cls = by_address.get(key) if isinstance(key, int) else classes.get(key)
         method = cls.moc.method(index) if cls is not None else None
-        if cls is not None and method is not None:
-            out[addr] = MethodRef(cls.name, index, method.kind, method.signature,
-                                  cls.address if isinstance(key, int) else None)
+        if cls is None or method is None or addr in full or (addr in out and method.cloned):
+            continue
+        out[addr] = MethodRef(cls.name, index, method.kind, method.signature,
+                              cls.address if isinstance(key, int) else None)
+        if not method.cloned:
+            full.add(addr)
     return out

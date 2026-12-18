@@ -5,25 +5,36 @@ wherever they are printed, and the reports and the declarations text stop at
 :data:`MAX_REPORT_CHARS` characters (the export keeps every class): a string
 table may hold names of up to 1 MiB, which a report would otherwise repeat on
 every line that mentions them (every constructor repeats the class name, every
-NOTIFY clause the signal's name).
+NOTIFY clause the signal's name).  The export writes every string table once
+and in full, and class infos (which are texts, not names: the D-Bus
+introspection XML of an adaptor runs to several KiB) in full up to
+:data:`MAX_EXPORT_INFO_CHARS` characters in all.
 """
 
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from . import constants as C
 from .connect import ConnectEdge
 from .metacall import Binding
 from .model import EXTERNAL, INTERNAL, MAX_NAME_CHARS, ClassRef, QtClass, QtMetadata, clip_name, clipped_method
-from .moc import Enumerator, Method, Property
+from .moc import ClassInfo, Enumerator, Method, Property
 
-__all__ = ["COMMENT_PREFIX", "MAX_NAME_CHARS", "MAX_REPORT_CHARS", "REPORT_TRUNCATED", "class_comment",
-           "class_declaration", "declarations_text", "merge_comment", "metadata_export", "metadata_markdown",
-           "metadata_plaintext", "metadata_summary", "revision_text", "strip_comment"]
+__all__ = ["COMMENT_PREFIX", "MAX_EXPORT_INFO_CHARS", "MAX_NAME_CHARS", "MAX_REPORT_CHARS", "REPORT_TRUNCATED",
+           "class_comment", "class_declaration", "declarations_text", "has_plugin_lines", "merge_comment",
+           "metadata_export", "metadata_markdown", "metadata_plaintext", "metadata_summary", "revision_text",
+           "strip_comment"]
 
 COMMENT_PREFIX = "[qt-meta]"
+#: Characters of class-info text (names and values longer than :data:`MAX_NAME_CHARS`) one export
+#: writes in full: 16 MiB, far more than the class infos of a real binary (a D-Bus adaptor's
+#: introspection XML is a few KiB).  Every class of a real binary has tables of its own; only
+#: classes sharing one data array (a crafted binary) repeat a text without bound.  Past the cap a
+#: longer text is clipped like a name and marked ``clipped``, and its full text stays in the export's
+#: ``string_tables``.
+MAX_EXPORT_INFO_CHARS = 1 << 24
 #: Hard cap on the classes the Markdown report details (the export has all of them).
 MAX_REPORT_CLASSES = 400
 #: Hard cap on the characters of one report or declarations text (the export has everything).
@@ -36,16 +47,36 @@ _DECLARATIONS_HEADER = ("// Qt classes recovered from moc metadata. Accessor nam
                         "// default value (the value itself is not in the metadata).")
 
 
+def has_plugin_lines(text: Optional[str]) -> bool:
+    """``text`` has a ``[qt-meta]`` line (lines end at ``\\n`` only, as :func:`merge_comment` writes them)."""
+    return any(line.startswith(COMMENT_PREFIX) for line in (text or "").split("\n"))
+
+
 def strip_comment(text: Optional[str]) -> str:
-    """``text`` without its ``[qt-meta]`` lines."""
-    lines = [line for line in (text or "").splitlines() if not line.startswith(COMMENT_PREFIX)]
-    return "\n".join(lines).strip("\n")
+    """``text`` without its ``[qt-meta]`` lines; every other character is kept as it is.
+
+    Lines end at ``\\n`` only: a ``\\r``, ``\\x85`` or ``U+2028`` in the user's
+    text is part of a line, and the text before and after the plugin lines
+    (leading and trailing newlines included) is returned unchanged, so
+    ``strip_comment(merge_comment(text, lines)) == text`` for any user text.
+    """
+    return "\n".join(line for line in (text or "").split("\n") if not line.startswith(COMMENT_PREFIX))
+
+
+def _one_line(text: str) -> str:
+    """``text`` with every line break ``str.splitlines`` knows replaced by a space (one comment line)."""
+    return " ".join(text.splitlines()) if text else text
 
 
 def merge_comment(existing: Optional[str], lines: Sequence[str]) -> str:
-    """Replace the ``[qt-meta]`` lines of ``existing`` with ``lines``; keep the rest."""
+    """Replace the ``[qt-meta]`` lines of ``existing`` with ``lines``; keep the rest.
+
+    Each of ``lines`` becomes exactly one ``[qt-meta]`` line (line breaks in a
+    name from the binary are written as spaces), so a later merge or
+    :func:`strip_comment` finds every line the plugin wrote.
+    """
     kept = strip_comment(existing)
-    new = "\n".join(f"{COMMENT_PREFIX} {line}" for line in lines)
+    new = "\n".join(f"{COMMENT_PREFIX} {_one_line(line)}" for line in lines)
     return f"{kept}\n{new}" if kept and new else (kept or new)
 
 
@@ -232,21 +263,57 @@ def _property_line(cls: QtClass, prop: Property, accessors: Mapping[Tuple[str, s
     return " ".join(parts) + ")"
 
 
-def _by_class(bindings: Iterable[Binding], *, properties: bool) -> Dict[str, List[Binding]]:
-    """The bindings by class name (with ``properties``, only the property accessors), in their order."""
-    out: Dict[str, List[Binding]] = {}
-    for binding in bindings:
-        if not properties or binding.prop is not None:
-            out.setdefault(binding.class_name, []).append(binding)
-    return out
+ClassKey = Union[int, str]
+
+
+def _class_key(binding: Binding) -> ClassKey:
+    """The class of ``binding``: its meta object when known (two classes may share a name), else its name."""
+    return binding.class_address if binding.class_address is not None else binding.class_name
+
+
+def _belongs(binding: Binding, cls: QtClass) -> bool:
+    """``binding`` is about ``cls`` (by meta object when the binding knows it, else by name)."""
+    if binding.class_address is not None:
+        return binding.class_address == cls.address
+    return binding.class_name == cls.name
+
+
+class _ByClass:
+    """The bindings by class (with ``properties``, only the property accessors), in their order.
+
+    A binding that knows its class's meta object is filed under that address,
+    any other under its class name; :meth:`get` returns both kinds for a class.
+    """
+
+    def __init__(self, bindings: Iterable[Binding], *, properties: bool) -> None:
+        self._groups: Dict[ClassKey, List[Tuple[int, Binding]]] = {}
+        for position, binding in enumerate(bindings):
+            if not properties or binding.prop is not None:
+                self._groups.setdefault(_class_key(binding), []).append((position, binding))
+
+    def get(self, cls: QtClass) -> List[Binding]:
+        """The bindings of ``cls``, in their order."""
+        found = self._groups.get(cls.address, []) + self._groups.get(cls.name, [])
+        if len(found) > 1:
+            found.sort(key=lambda item: item[0])
+        return [binding for _position, binding in found]
+
+
+def _by_class(bindings: Iterable[Binding], *, properties: bool) -> _ByClass:
+    return _ByClass(bindings, properties=properties)
 
 
 def _accessors(bindings: Iterable[Binding], cls: QtClass) -> Dict[Tuple[str, str], str]:
     out: Dict[Tuple[str, str], str] = {}
     for binding in bindings:
-        if binding.class_name == cls.name and binding.prop is not None:
+        if binding.prop is not None and _belongs(binding, cls):
             out[(binding.prop.name, binding.role.split()[0])] = binding.member
     return out
+
+
+def _section(method: Method) -> str:
+    """The access section a constructor or invokable method is declared in (an invalid access reads as public)."""
+    return method.access if method.access in ("protected", "private") else "public"
 
 
 def _declaration_lines(cls: QtClass, accessors: Mapping[Tuple[str, str], str]) -> Iterator[str]:
@@ -288,19 +355,24 @@ def _declaration_lines(cls: QtClass, accessors: Mapping[Tuple[str, str], str]) -
     qt_major = cls.qt_major
     defaults = _defaults(moc.methods)
     ctor_defaults = _defaults(moc.constructors)
-    invokables = moc.invokables
-    if moc.enumerators or any(not m.cloned for m in moc.constructors) or any(not m.cloned for m in invokables):
+    # constructors first, then invokable methods, each under the access moc recorded for it
+    members = [(m, ctor_defaults.get(m.index, 0)) for m in moc.constructors if not m.cloned] + \
+        [(m, defaults.get(m.index, 0)) for m in moc.invokables if not m.cloned]
+    public = bool(moc.enumerators)
+    if public:
         yield "public:"
         declared = set()
         for enum in moc.enumerators:
             for line in _enum_lines(enum, "Q_ENUM", declared):
                 yield body + line
-        for method in moc.constructors:
-            if not method.cloned:
-                yield body + _method_line(short, qt_major, method, ctor_defaults.get(method.index, 0), True)
-        for method in invokables:
-            if not method.cloned:
-                yield body + _method_line(short, qt_major, method, defaults.get(method.index, 0), True)
+    for access in ("public", "protected", "private"):
+        group = [(method, count) for method, count in members if _section(method) == access]
+        if not group:
+            continue
+        if not (access == "public" and public):
+            yield f"{access}:"
+        for method, count in group:
+            yield body + _method_line(short, qt_major, method, count, True)
     signals = moc.signals
     if any(not m.cloned for m in signals):
         yield "Q_SIGNALS:"
@@ -360,7 +432,7 @@ def declarations_text(md: QtMetadata, bindings: Iterable[Binding] = ()) -> str:
     for position, cls in enumerate(ordered):
         if position and not out.add(""):
             break
-        if not out.declaration(cls, accessors.get(cls.name, ())):
+        if not out.declaration(cls, accessors.get(cls)):
             break
     if not ordered:
         out.add("")
@@ -461,7 +533,7 @@ def _summary_rows(md: QtMetadata) -> List[Tuple[str, str]]:
     props = sum(len(c.moc.properties) for c in md.classes)
     return [("Classes", f"{len(md.classes)}" + (f" ({detail})" if detail else "")),
             ("moc revision", revisions), ("Meta object layout", layouts),
-            ("External base classes", ", ".join(clip_name(name) for name in md.externals) or "-"),
+            ("External base classes", ", ".join(clip_name(name) for name in md.external_bases) or "-"),
             ("Signals / slots / invokables / properties", f"{signals} / {slots} / {invokables} / {props}")]
 
 
@@ -502,12 +574,12 @@ def metadata_markdown(md: QtMetadata, title: str, *, applied: Sequence[Tuple[str
         rows.append(f"| Superclass | {_cell(_ref_text(cls.superclass))} |")
         if cls.related:
             rows.append(f"| Related meta objects | {_cell(', '.join(_ref_text(r) for r in cls.related))} |")
-        functions = sorted(named.get(cls.name, ()), key=lambda b: b.address)
+        functions = sorted(named.get(cls), key=lambda b: b.address)
         if functions:
             rows.append(f"| Named functions | {len(functions)} |")
         if not out.add(*rows, "", "```cpp"):
             break
-        complete = out.declaration(cls, accessors.get(cls.name, ()))
+        complete = out.declaration(cls, accessors.get(cls))
         out.force("```")  # the code block is closed even when the declaration was cut
         if not complete or not out.add(""):
             break
@@ -550,7 +622,7 @@ def metadata_plaintext(md: QtMetadata, title: str, *, applied: Sequence[Tuple[st
         out.add("", "Connections:")
         out.extend(f"  {edge.site:#x} {edge.describe()}" for edge in edges[:500])
     for cls in md.classes[:MAX_REPORT_CLASSES]:
-        if not out.add("") or not out.declaration(cls, accessors.get(cls.name, ())):
+        if not out.add("") or not out.declaration(cls, accessors.get(cls)):
             break
     if md.warnings:
         out.add("", "Warnings:")
@@ -562,7 +634,16 @@ def _type_json(type_info) -> Dict[str, object]:
     return {"name": clip_name(type_info.name), "builtin": type_info.builtin}
 
 
-def _method_json(method: Method, functions: Mapping[Tuple[str, int, str], int], cls: QtClass,
+FunctionKey = Tuple[ClassKey, int, str]
+
+
+def _function_of(functions: Mapping[FunctionKey, int], cls: QtClass, method: Method) -> Optional[int]:
+    """The function bound to ``method`` of ``cls``: by its meta object, else (a binding without one) by name."""
+    found = functions.get((cls.address, method.index, method.kind))
+    return found if found is not None else functions.get((cls.name, method.index, method.kind))
+
+
+def _method_json(method: Method, functions: Mapping[FunctionKey, int], cls: QtClass,
                  class_name: str) -> Dict[str, object]:
     """``method`` as JSON (names clipped; ``class_name`` is the clipped name of ``cls``)."""
     shown = clipped_method(method)
@@ -572,7 +653,7 @@ def _method_json(method: Method, functions: Mapping[Tuple[str, int, str], int], 
         "return": shown.return_name if method.kind != "constructor" else None,
         "parameters": [{"type": arg.type.name, "name": arg.name} for arg in shown.arguments],
         "tag": shown.tag, "flags": list(C.flag_names(method.flags & ~0x0F, C.METHOD_FLAG_NAMES)),
-        "revision": method.revision, "function": functions.get((cls.name, method.index, method.kind)),
+        "revision": method.revision, "function": _function_of(functions, cls, method),
     }
 
 
@@ -583,16 +664,57 @@ def _notify_json(moc, prop: Property) -> Optional[str]:
     return clip_name(prop.notify_name) if prop.notify_name is not None else None
 
 
+class _InfoTexts:
+    """The class-info texts of one export: in full while :data:`MAX_EXPORT_INFO_CHARS` lasts, then clipped."""
+
+    def __init__(self) -> None:
+        self.left = MAX_EXPORT_INFO_CHARS
+
+    def shown(self, text: str) -> Tuple[str, bool]:
+        """``text`` as the export writes it, and whether it was clipped."""
+        if len(text) <= MAX_NAME_CHARS:
+            return text, False
+        if len(text) <= self.left:
+            self.left -= len(text)
+            return text, False
+        return clip_name(text), True
+
+    def entry(self, info: ClassInfo) -> Dict[str, object]:
+        """``info`` as JSON: its texts, their string-table indices and whether a text was clipped."""
+        name, name_clipped = self.shown(info.name)
+        value, value_clipped = self.shown(info.value)
+        return {"name": name, "value": value, "name_index": info.name_index, "value_index": info.value_index,
+                "clipped": name_clipped or value_clipped}
+
+
 def metadata_export(md: QtMetadata, *, bindings: Iterable[Binding] = (), edges: Sequence[ConnectEdge] = (),
                     tool_version: str = "") -> Dict[str, object]:
-    """Everything recovered, as JSON-serializable data (names clipped to :data:`MAX_NAME_CHARS`)."""
+    """Everything recovered, as JSON-serializable data (names clipped to :data:`MAX_NAME_CHARS`).
+
+    Each string table is written once and in full, under ``string_tables``,
+    however many classes share it; a class names its table by
+    ``tables.string_table`` (its position in that list) and
+    ``tables.stringdata`` (its address).  Class infos are written in full
+    (see :data:`MAX_EXPORT_INFO_CHARS`) with the indices of their strings in
+    the class's table, so a clipped one is still in the export in full.  A
+    function is attached to the class whose meta object its binding names
+    (classes may share a name).
+    """
     found = list(bindings)
-    functions: Dict[Tuple[str, int, str], int] = {}
+    functions: Dict[FunctionKey, int] = {}
     for binding in found:
         if binding.method is not None:
-            functions.setdefault((binding.class_name, binding.method.index, binding.method.kind), binding.address)
+            functions.setdefault((_class_key(binding), binding.method.index, binding.method.kind), binding.address)
+    positions: Dict[Tuple[int, str], int] = {}
+    string_tables: List[Dict[str, object]] = []
+    infos = _InfoTexts()
     classes = []
     for cls in md.classes:
+        table = cls.strings
+        position = positions.get((table.address, table.kind))
+        if position is None:
+            position = positions[(table.address, table.kind)] = len(string_tables)
+            string_tables.append({"address": table.address, "kind": table.kind, "strings": list(table.strings)})
         moc = cls.moc
         name = clip_name(cls.name)
         flag_table = C.PROPERTY_FLAG_NAMES_QT5 if cls.qt_major == 5 else C.PROPERTY_FLAG_NAMES_QT6
@@ -603,11 +725,11 @@ def metadata_export(md: QtMetadata, *, bindings: Iterable[Binding] = (), edges: 
                            "address": cls.superclass.address, "via": cls.superclass.via},
             "related": [{"name": clip_name(r.name), "kind": r.kind, "address": r.address, "via": r.via}
                         for r in cls.related],
-            "tables": {"stringdata": cls.record.stringdata, "strings": len(cls.strings), "data": cls.record.data,
-                       "data_ints": moc.length, "static_metacall": cls.static_metacall or None,
+            "tables": {"stringdata": cls.record.stringdata, "string_table": position, "strings": len(cls.strings),
+                       "data": cls.record.data, "data_ints": moc.length, "static_metacall": cls.static_metacall or None,
                        "meta_types": cls.record.metatypes or None},
             "flags": list(C.flag_names(moc.flags, C.METAOBJECT_FLAG_NAMES)),
-            "class_infos": [{"name": i.name, "value": i.value} for i in moc.class_infos],
+            "class_infos": [infos.entry(info) for info in moc.class_infos],
             "methods": [_method_json(m, functions, cls, name) for m in moc.methods],
             "constructors": [_method_json(m, functions, cls, name) for m in moc.constructors],
             "properties": [{
@@ -618,11 +740,10 @@ def metadata_export(md: QtMetadata, *, bindings: Iterable[Binding] = (), edges: 
                        "flags": list(C.flag_names(e.flags, C.ENUM_FLAG_NAMES)),
                        "keys": [{"name": clip_name(k.name), "value": e.signed_value(k)} for k in e.keys]}
                       for e in moc.enumerators],
-            "strings": list(cls.strings.strings),
         })
     return {
         "tool": "Qt Metadata Recovery", "version": tool_version, "pointer_size": md.ptrsize,
-        "big_endian": md.big_endian, "classes": classes,
+        "big_endian": md.big_endian, "classes": classes, "string_tables": string_tables,
         "functions": [{"address": b.address, "name": _binding_name(b), "role": b.role, "confidence": b.confidence,
                        "evidence": b.evidence} for b in sorted(found, key=lambda b: b.address)],
         "connections": [{"kind": e.kind, "site": e.site, "function": e.function, "signal": e.signal_text,

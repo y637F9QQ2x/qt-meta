@@ -212,6 +212,13 @@ class QtMetadata:
                  if ref.kind == EXTERNAL and ref.name}
         return tuple(sorted(names))
 
+    @property
+    def external_bases(self) -> Tuple[str, ...]:
+        """The external classes the recovered classes derive from (related meta objects are not bases)."""
+        names = {cls.superclass.name for cls in self.classes
+                 if cls.superclass.kind == EXTERNAL and cls.superclass.name}
+        return tuple(sorted(names))
+
     def stat(self, name: str) -> int:
         return dict(self.stats).get(name, 0)
 

@@ -34,11 +34,14 @@ from .model import MAX_TEXT_CHARS, QtClass, clip_name, clipped_method
 from .moc import Method, Property
 from .symbols import c_identifier
 
-__all__ = ["Abi", "ActivateCall", "Binding", "DispatchCase", "EmitNote", "bind_dispatch", "bind_signals",
-           "enum_type_map", "merge_bindings", "method_prototype", "static_metacall_prototype"]
+__all__ = ["Abi", "ActivateCall", "Binding", "DispatchCase", "EmitNote", "MAX_CONFLICTS", "bind_dispatch",
+           "bind_signals", "class_enum_types", "enum_type_map", "merge_bindings", "method_prototype",
+           "static_metacall_prototype"]
 
 #: A signal body is small: at most this many basic blocks.
 SIGNAL_MAX_BLOCKS = 6
+#: Conflicts :func:`merge_bindings` describes at most (the plugin logs the first few).
+MAX_CONFLICTS = 256
 
 HIGH = "high"
 MEDIUM = "medium"
@@ -97,7 +100,12 @@ class Binding:
 
 @dataclass(frozen=True)
 class EmitNote:
-    """An activate call that is not a signal body: an emit of ``class_name::signature``."""
+    """An activate call that is not a signal body: an emit of ``class_name::signature``.
+
+    ``signature`` is the signal's signature with its names clipped, at most
+    about :data:`model.MAX_TEXT_CHARS` characters (the notes of one signal
+    share one string).
+    """
 
     function: int
     site: int
@@ -113,9 +121,15 @@ class EmitNote:
 
 def bind_signals(calls: Iterable[ActivateCall], classes: Mapping[int, QtClass]
                  ) -> Tuple[List[Binding], List[EmitNote]]:
-    """Signal bodies from ``QMetaObject::activate`` calls (``classes`` by meta-object address)."""
+    """Signal bodies from ``QMetaObject::activate`` calls (``classes`` by meta-object address).
+
+    The signature of an emitted signal is clipped once per signal and shared by
+    its notes: a data array may give one signature megabytes of type names,
+    which every emit site would otherwise copy.
+    """
     by_function: Dict[int, List[ActivateCall]] = {}
     notes: List[EmitNote] = []
+    signatures: Dict[Tuple[int, int], str] = {}
     for call in calls:
         cls = classes.get(call.meta_object)
         if cls is None or not 0 <= call.index < cls.moc.signal_count:
@@ -135,7 +149,12 @@ def bind_signals(calls: Iterable[ActivateCall], classes: Mapping[int, QtClass]
             continue
         for call in found:
             owner = classes[call.meta_object]
-            notes.append(EmitNote(function, call.site, owner.name, owner.moc.methods[call.index].signature))
+            key = (call.meta_object, call.index)
+            signature = signatures.get(key)
+            if signature is None:
+                signature = signatures[key] = clip_name(clipped_method(owner.moc.methods[call.index]).signature,
+                                                        MAX_TEXT_CHARS)
+            notes.append(EmitNote(function, call.site, owner.name, signature))
     return bindings, notes
 
 
@@ -191,11 +210,18 @@ def _rank(binding: Binding) -> Tuple[int, int, int]:
             len(method.arguments) if method is not None else 0)
 
 
+def _short_name(binding: Binding) -> str:
+    """``binding.name`` with the class and member names clipped."""
+    return f"{clip_name(binding.class_name)}::{clip_name(binding.member)}"
+
+
 def merge_bindings(bindings: Iterable[Binding]) -> Tuple[Dict[int, Binding], List[str]]:
     """One binding per function: high confidence first, then the full (not cloned) signature.
 
     A function claimed for two different members keeps the best claim and is
-    reported in the returned conflicts.
+    reported in the returned conflicts: the first :data:`MAX_CONFLICTS`, with
+    the names clipped (classes that share one ``qt_static_metacall`` claim each
+    of its functions once per class).
     """
     chosen: Dict[int, Binding] = {}
     conflicts: List[str] = []
@@ -205,9 +231,10 @@ def merge_bindings(bindings: Iterable[Binding]) -> Tuple[Dict[int, Binding], Lis
             chosen[binding.address] = binding
             continue
         better = binding if _rank(binding) > _rank(current) else current
-        if current.name != binding.name:
-            conflicts.append(f"{binding.address:#x} is claimed as {current.name} and as {binding.name}; "
-                             f"kept {better.name}")
+        if (current.class_name, current.member) != (binding.class_name, binding.member) and \
+                len(conflicts) < MAX_CONFLICTS:
+            conflicts.append(f"{binding.address:#x} is claimed as {_short_name(current)} and as "
+                             f"{_short_name(binding)}; kept {_short_name(better)}")
         chosen[binding.address] = better
     return chosen, conflicts
 
@@ -261,16 +288,42 @@ _NONTRIVIAL_TEMPLATES = ("QList<", "QVector<", "QMap<", "QHash<", "QSet<", "QMul
                          "std::map<", "std::function<", "std::string")
 
 
-def _enum_like(cls: QtClass, name: str) -> Optional[str]:
-    short = name.rsplit("::", 1)[-1]
+EnumTypes = Mapping[str, Optional[str]]
+
+
+def class_enum_types(cls: QtClass) -> Dict[str, Optional[str]]:
+    """``{enum or flag type name: C type}`` of the enumerators of ``cls`` (the first declaration of a name wins).
+
+    A ``Q_DECLARE_FLAGS`` type (``QFlags<Enum>``, whose name differs from its
+    enum's) maps to ``None``: it is a class, which may travel by value or
+    through a pointer (MSVC returns it through a hidden pointer, and moc writes
+    ``const Flags &`` as ``Flags``), so a prototype that uses it would be a
+    guess.  Revision 7 does not record a flag's enum, so a flag type there
+    cannot be told from an enum declared as a flag and maps to ``None`` too;
+    the enum of a flag type maps to its integer type.  Built once per class,
+    so typing a method costs a lookup per parameter, not a pass over the enums.
+    """
+    out: Dict[str, Optional[str]] = {}
+    unknown_enum = cls.revision < 8
     for enum in cls.moc.enumerators:
-        if short in (enum.name, enum.enum_name):
-            return "int64_t" if enum.is_64bit else "int32_t"
-    return None
+        ctype = "int64_t" if enum.is_64bit else "int32_t"
+        if enum.is_flag and (unknown_enum or enum.name != enum.enum_name):
+            out.setdefault(enum.name, None)
+            if not unknown_enum:
+                out.setdefault(enum.enum_name, ctype)
+        else:
+            out.setdefault(enum.name, ctype)
+            out.setdefault(enum.enum_name, ctype)
+    return out
 
 
-def _c_type(name: str, cls: QtClass, abi: Abi, enum_types: Mapping[str, str]) -> Tuple[Optional[str], bool]:
-    """``(C type, passed through a pointer)`` for the Qt type ``name``; ``(None, False)`` when ambiguous."""
+def _c_type(name: str, abi: Abi, enum_types: EnumTypes, local: EnumTypes) -> Tuple[Optional[str], bool]:
+    """``(C type, passed through a pointer)`` for the Qt type ``name``; ``(None, False)`` when ambiguous.
+
+    ``local`` is :func:`class_enum_types` of the method's class (matched by the
+    last part of the name), ``enum_types`` the qualified enum and flag types of
+    every class (a ``None`` type marks a flag type).
+    """
     text = " ".join(name.replace("const ", " ").split())
     if text in ("long", "ulong", "unsigned long"):
         return ("int" if text == "long" else "uint") + f"{8 * abi.long_size}_t", False
@@ -284,9 +337,11 @@ def _c_type(name: str, cls: QtClass, abi: Abi, enum_types: Mapping[str, str]) ->
         if pointee.replace("::", "").replace("_", "a").isalnum() and pointee[:1].isalpha():
             return f"struct {c_identifier(pointee)}{stars}", False
         return "void*", False
-    enum = _enum_like(cls, text) or enum_types.get(text)
-    if enum is not None:
-        return enum, False
+    short = text.rsplit("::", 1)[-1]
+    if short in local:
+        return local[short], False
+    if text in enum_types:
+        return enum_types[text], False
     if text in _NONTRIVIAL or text.startswith(_NONTRIVIAL_TEMPLATES):
         return "void*", True
     return None, False
@@ -299,18 +354,21 @@ def _param_name(name: str, index: int) -> str:
     return clean
 
 
-def method_prototype(cls: QtClass, method: Method, abi: Abi,
-                     enum_types: Optional[Mapping[str, str]] = None) -> Optional[str]:
+def method_prototype(cls: QtClass, method: Method, abi: Abi, enum_types: Optional[EnumTypes] = None,
+                     class_enums: Optional[EnumTypes] = None) -> Optional[str]:
     """A C declaration ``ret f(struct Class* this, ...)`` for ``method``, or ``None`` when ambiguous.
 
     ``enum_types`` names further enum/flag types (``fx::Channel``) known from
-    other classes, as ``{type name: C type}``.
+    other classes, as ``{type name: C type}`` (see :func:`enum_type_map`).
+    ``class_enums`` is :func:`class_enum_types` of ``cls`` (built here when not
+    given; a caller typing many methods of one class passes it).
     """
     enums = enum_types or {}
+    local = class_enums if class_enums is not None else class_enum_types(cls)
     this = f"struct {cls.identifier}* this"
     params: List[str] = []
     for index, arg in enumerate(method.arguments):
-        ctype, indirect = _c_type(arg.type.name, cls, abi, enums)
+        ctype, indirect = _c_type(arg.type.name, abi, enums, local)
         if ctype is None:
             return None
         if indirect and abi.msvc and abi.ptrsize == 4:
@@ -322,7 +380,7 @@ def method_prototype(cls: QtClass, method: Method, abi: Abi,
     if method.kind == "constructor":
         ret = f"struct {cls.identifier}*" if abi.msvc else "void"
         return f"{ret} {convention}f({', '.join([this] + params)})"
-    ret, indirect = _c_type(method.return_name or "void", cls, abi, enums)
+    ret, indirect = _c_type(method.return_name or "void", abi, enums, local)
     if ret is None:
         return None
     if indirect:
@@ -340,12 +398,15 @@ def static_metacall_prototype() -> str:
     return "void f(struct QObject* _o, enum QMetaObjectCall _c, int32_t _id, void** _a)"
 
 
-def enum_type_map(classes: Sequence[QtClass]) -> Dict[str, str]:
-    """``{"Counter::Mode": "int32_t", ...}`` for every enum and flag type of the recovered classes."""
-    out: Dict[str, str] = {}
+def enum_type_map(classes: Sequence[QtClass]) -> Dict[str, Optional[str]]:
+    """``{"Counter::Mode": "int32_t", ...}`` for every enum and flag type of the recovered classes.
+
+    A flag type (see :func:`class_enum_types`) maps to ``None``, and so does a
+    name that two classes of one name declare one as a flag type, one not.
+    """
+    out: Dict[str, Optional[str]] = {}
     for cls in classes:
-        for enum in cls.moc.enumerators:
-            ctype = "int64_t" if enum.is_64bit else "int32_t"
-            for name in {enum.name, enum.enum_name}:
-                out[f"{cls.name}::{name}"] = ctype
+        for name, ctype in class_enum_types(cls).items():
+            key = f"{cls.name}::{name}"
+            out[key] = None if ctype is None or (key in out and out[key] is None) else ctype
     return out

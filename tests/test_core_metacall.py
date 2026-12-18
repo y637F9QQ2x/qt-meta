@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from qt_meta.core import constants as C
+from qt_meta.core import metacall
 from qt_meta.core.metacall import (Abi, ActivateCall, Binding, DispatchCase, bind_dispatch, bind_signals,
                                    enum_type_map, merge_bindings, method_prototype, static_metacall_prototype)
+from qt_meta.core.model import MAX_NAME_CHARS, clip_name
 from qt_meta.core.recover import analyze_image
 
 from mocgen import FClass, FEnum, FMethod, FProperty, ImageBuilder, sample_class
@@ -85,6 +89,39 @@ def test_merge_bindings():
     assert Binding(1, "A", "qt_metacall", "qt_metacall", "high", "call").describe() == "A: qt_metacall (call)"
 
 
+def test_merge_bindings_caps_and_clips_conflicts():
+    # classes that share one qt_static_metacall claim each of its functions once per class, and a string table
+    # may give their names up to 1 MiB: the conflicts are capped and clipped, the choice of each function is not
+    limit = MAX_NAME_CHARS
+    count = metacall.MAX_CONFLICTS + 44
+    bindings, best, names = [], {}, {}
+    for i in range(count):
+        address = 0x1000 + 0x10 * i
+        weak = Binding(address, f"Weak{i}_" + "w" * (limit + 100), "slot", f"lose{i}_" + "l" * (limit + 50),
+                       "medium", f"case {i}")
+        strong = Binding(address, f"Strong{i}_" + "s" * (limit + 200), "signal", f"keep{i}_" + "k" * (limit + 75),
+                         "high", "activate")
+        # the best claim comes second for even addresses and first for odd ones, on both sides of the cap
+        bindings.extend([weak, strong] if i % 2 == 0 else [strong, weak])
+        best[address] = strong
+        names[address] = [f"{clip_name(b.class_name)}::{clip_name(b.member)}" for b in (weak, strong)]
+    chosen, conflicts = merge_bindings(bindings)
+    assert len(conflicts) == metacall.MAX_CONFLICTS
+    assert len(chosen) == count
+    assert all(chosen[address] is strong for address, strong in best.items())
+    past_cap = [address for i, address in enumerate(best) if i >= metacall.MAX_CONFLICTS]
+    assert len(past_cap) == 44 and all(chosen[address].confidence == "high" for address in past_cap)
+    bound = 3 * (2 * limit + 8) + 64
+    for i, text in enumerate(conflicts):
+        address = 0x1000 + 0x10 * i
+        weak, strong = names[address]
+        # both names of each claim are longer than the limit, so each is cut and marked
+        assert weak.count("...") == 2 and strong.count("...") == 2
+        first, second = (weak, strong) if i % 2 == 0 else (strong, weak)
+        assert text == f"{address:#x} is claimed as {first} and as {second}; kept {strong}"
+        assert len(text) <= bound
+
+
 def test_prototypes():
     md, counter, worker = recovered(13)
     moc = counter.moc
@@ -133,3 +170,91 @@ def test_msvc_class_return():
         "void* f(struct C* this, void* result, int32_t i)"
     assert method_prototype(cls, cls.moc.methods[0], Abi(ptrsize=4, long_size=4)) == \
         "void* f(void* result, struct C* this, int32_t i)"
+
+
+# --------------------------------------------------------------------------- enum and flag types
+
+
+def _holder(revision: int = 12, enums=None, **members):
+    builder = ImageBuilder()
+    enums = enums if enums is not None else [FEnum("Options", [("A", 1), ("B", 2)], enum_name="Option", flag=True),
+                                             FEnum("Mode", [("Off", 0)])]
+    builder.add_class(FClass("Holder", enums=enums, **members), revision)
+    builder.add_class(FClass("User", slots=[FMethod("take", params=[("Holder::Options", "o")]),
+                                            FMethod("pick", params=[("Holder::Option", "o")])]), revision)
+    md = analyze_image(builder.image())
+    return md, md.by_name["Holder"], md.by_name["User"]
+
+
+@pytest.mark.parametrize("abi", [Abi(ptrsize=8, msvc=True, long_size=4), Abi(), Abi(ptrsize=4, msvc=True,
+                                                                                     thiscall=True, long_size=4)])
+def test_flag_types_leave_the_method_untyped(abi):
+    md, holder, user = _holder(methods=[FMethod("options", "Options"), FMethod("option", "Option"),
+                                        FMethod("mode", "Mode")],
+                               slots=[FMethod("setOptions", params=[("Options", "o")]),
+                                      FMethod("setOption", params=[("Option", "o")])])
+    enums = enum_type_map(md.classes)
+    by_name = {m.name: m for m in holder.moc.methods}
+    # QFlags<Option> is a class: MSVC returns it through a hidden pointer and moc writes "const Options &" as
+    # "Options", so a prototype would be a guess
+    assert method_prototype(holder, by_name["options"], abi, enums) is None
+    assert method_prototype(holder, by_name["setOptions"], abi, enums) is None
+    this = "struct Holder* this"
+    convention = "__thiscall " if abi.thiscall else ""
+    assert method_prototype(holder, by_name["option"], abi, enums) == f"int32_t {convention}f({this})"
+    assert method_prototype(holder, by_name["mode"], abi, enums) == f"int32_t {convention}f({this})"
+    assert method_prototype(holder, by_name["setOption"], abi, enums) == f"void {convention}f({this}, int32_t o)"
+    take, pick = user.moc.methods
+    assert method_prototype(user, take, abi, enums) is None
+    assert method_prototype(user, pick, abi, enums) == f"void {convention}f(struct User* this, int32_t o)"
+    assert enums["Holder::Options"] is None and enums["Holder::Option"] == "int32_t"
+    assert enums["Holder::Mode"] == "int32_t"
+
+
+def test_flags_of_revision_7_are_left_untyped():
+    # revision 7 does not record a flag's enum: a flag type cannot be told from an enum declared as a flag
+    md, holder, user = _holder(7, enums=[FEnum("Options", [("A", 1)], flag=True), FEnum("Mode", [("Off", 0)])],
+                               methods=[FMethod("options", "Options"), FMethod("mode", "Mode")])
+    enums = enum_type_map(md.classes)
+    options, mode = holder.moc.methods
+    assert method_prototype(holder, options, Abi(), enums) is None
+    assert method_prototype(holder, mode, Abi(), enums) == "int32_t f(struct Holder* this)"
+    assert metacall.class_enum_types(holder) == {"Options": None, "Mode": "int32_t"}
+
+
+def test_an_enum_name_shared_with_a_flag_type_of_another_class_stays_untyped():
+    builder = ImageBuilder()
+    builder.add_class(FClass("Twin", enums=[FEnum("Kinds", [("A", 1)], enum_name="Kind", flag=True)]), 12)
+    builder.add_class(FClass("Twin", enums=[FEnum("Kinds", [("A", 1)])], slots=[FMethod("s")]), 12)
+    enums = enum_type_map(analyze_image(builder.image()).classes)
+    assert enums["Twin::Kinds"] is None and enums["Twin::Kind"] == "int32_t"
+
+
+class _CountingEnums(tuple):
+    """The enumerators of a class, counting the passes over them."""
+
+    passes = 0
+
+    def __iter__(self):
+        type(self).passes += 1
+        return super().__iter__()
+
+
+def test_prototypes_look_enums_up_once_per_class():
+    count = 2000
+    enums = [FEnum(f"E{i}", [(f"K{i}", i)]) for i in range(count)]
+    params = [(f"E{count - 1}", f"a{i}") for i in range(128)]
+    md, holder, _user = _holder(enums=enums, signals=[FMethod("wide", params=params)])
+    assert len(holder.moc.enumerators) == count
+    counted = _CountingEnums(holder.moc.enumerators)
+    _CountingEnums.passes = 0
+    cls = replace(holder, parsed=replace(holder.parsed, moc=replace(holder.moc, enumerators=counted)))
+    expected = "void f(struct Holder* this, " + ", ".join(f"int32_t a{i}" for i in range(128)) + ")"
+    assert method_prototype(cls, cls.moc.methods[0], Abi()) == expected
+    assert _CountingEnums.passes == 1  # one pass builds the lookup; each of 128 parameters scanned 2000 enums before
+    local = metacall.class_enum_types(cls)
+    _CountingEnums.passes = 0
+    for _ in range(50):
+        assert method_prototype(cls, cls.moc.methods[0], Abi(), {}, local) == expected
+    assert _CountingEnums.passes == 0  # a caller typing many methods of one class passes the lookup
+    assert local[f"E{count - 1}"] == "int32_t" and len(local) == count
