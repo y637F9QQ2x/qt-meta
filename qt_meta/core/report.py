@@ -37,6 +37,12 @@ COMMENT_PREFIX = "[qt-meta]"
 MAX_EXPORT_INFO_CHARS = 1 << 24
 #: Hard cap on the classes the Markdown report details (the export has all of them).
 MAX_REPORT_CLASSES = 400
+#: Hard cap on the connections one report lists (the export has all of them).
+MAX_REPORT_EDGES = 500
+#: Hard cap on the warnings one report lists (the export has all of them).
+MAX_REPORT_WARNINGS = 200
+#: Hard cap on the meta objects :func:`metadata_summary` lists (its ``classes`` is the full count).
+MAX_SUMMARY_META_OBJECTS = 5000
 #: Hard cap on the characters of one report or declarations text (the export has everything).
 MAX_REPORT_CHARS = 1 << 22
 REPORT_TRUNCATED = "Report truncated at 4 MiB; Export Metadata... writes every class."
@@ -560,7 +566,9 @@ def metadata_markdown(md: QtMetadata, title: str, *, applied: Sequence[Tuple[str
     out.extend(_hierarchy(md))
     if edges:
         out.add("", "## Connections", "")
-        out.extend(f"- `{edge.site:#x}` {_cell(edge.describe())}" for edge in edges[:500])
+        out.extend(f"- `{edge.site:#x}` {_cell(edge.describe())}" for edge in edges[:MAX_REPORT_EDGES])
+        if len(edges) > MAX_REPORT_EDGES:
+            out.add(f"{len(edges) - MAX_REPORT_EDGES} more connections are in the export.")
     out.add("", "## Classes", "")
     for cls in md.classes[:MAX_REPORT_CLASSES]:
         if out.full:
@@ -598,8 +606,10 @@ def _warnings_md(md: QtMetadata) -> Iterator[str]:
     if not md.warnings:
         return
     yield from ("", "## Warnings", "")
-    for warning in md.warnings[:200]:
+    for warning in md.warnings[:MAX_REPORT_WARNINGS]:
         yield f"- {_cell(warning)}"
+    if len(md.warnings) > MAX_REPORT_WARNINGS:
+        yield f"- {len(md.warnings) - MAX_REPORT_WARNINGS} more warnings are in the export."
 
 
 def metadata_plaintext(md: QtMetadata, title: str, *, applied: Sequence[Tuple[str, str]] = (),
@@ -620,13 +630,17 @@ def metadata_plaintext(md: QtMetadata, title: str, *, applied: Sequence[Tuple[st
         out.extend("  " + line for line in _hierarchy(md))
     if edges:
         out.add("", "Connections:")
-        out.extend(f"  {edge.site:#x} {edge.describe()}" for edge in edges[:500])
+        out.extend(f"  {edge.site:#x} {edge.describe()}" for edge in edges[:MAX_REPORT_EDGES])
+        if len(edges) > MAX_REPORT_EDGES:
+            out.add(f"  {len(edges) - MAX_REPORT_EDGES} more connections are in the export.")
     for cls in md.classes[:MAX_REPORT_CLASSES]:
         if not out.add("") or not out.declaration(cls, accessors.get(cls)):
             break
     if md.warnings:
         out.add("", "Warnings:")
-        out.extend(f"  {w}" for w in md.warnings[:200])
+        out.extend(f"  {w}" for w in md.warnings[:MAX_REPORT_WARNINGS])
+        if len(md.warnings) > MAX_REPORT_WARNINGS:
+            out.add(f"  {len(md.warnings) - MAX_REPORT_WARNINGS} more warnings are in the export.")
     return out.text("", REPORT_TRUNCATED)
 
 
@@ -762,5 +776,5 @@ def metadata_summary(md: QtMetadata) -> Dict[str, object]:
         "revisions": [int(r) for r in md.revisions],
         "layouts": [layout.value for layout in md.layouts],
         "externals": [clip_name(name) for name in list(md.externals)[:200]],
-        "meta_objects": [[cls.address, clip_name(cls.name)] for cls in md.classes[:5000]],
+        "meta_objects": [[cls.address, clip_name(cls.name)] for cls in md.classes[:MAX_SUMMARY_META_OBJECTS]],
     }

@@ -18,7 +18,8 @@ from .core.metacall import (Abi, ActivateCall, Binding, DispatchCase, EmitNote, 
 from .core.metaobject import Layout
 from .core.model import EXTERNAL, INTERNAL, MAX_NAME_CHARS, NONE, RUNTIME, QtClass, QtMetadata, clip_name
 from .core.recover import AnalysisOptions, layouts_for_format
-from .core.report import class_comment, has_plugin_lines, merge_comment, metadata_summary, strip_comment
+from .core.report import (MAX_SUMMARY_META_OBJECTS, class_comment, has_plugin_lines, merge_comment,
+                          metadata_summary, strip_comment)
 from .core.resolve import Resolver
 from .core.signatures import SignalSlotString, find_signal_slot_strings
 from .core.strings import QT5
@@ -985,6 +986,9 @@ def _store_summary(bv, md: QtMetadata, meta_type: str, merge: bool, helper_types
     """
     old = _load_state(bv)
     stored = metadata_summary(md)
+    if len(md.classes) > MAX_SUMMARY_META_OBJECTS:
+        log("warn", f"the view state lists the first {MAX_SUMMARY_META_OBJECTS} of {len(md.classes)} meta objects; "
+                    "Export Metadata... writes every class")
     if meta_type and md.classes:
         stored["types_defined"] = [meta_type]
         stored["helper_types"] = sorted(set(helper_types))
@@ -995,7 +999,8 @@ def _store_summary(bv, md: QtMetadata, meta_type: str, merge: bool, helper_types
         objects = {address: name for address, name in old["meta_objects"]}
         objects.update({address: name for address, name in stored["meta_objects"]})  # type: ignore[misc]
         stored["meta_objects"] = [[a, n] for a, n in sorted(objects.items())]
-        stored["classes"] = len(objects)
+        # the stored lists are capped, so the count is the larger one: at least as many classes as before
+        stored["classes"] = max(_stored_class_count(bv), len(md.classes), len(objects))
         for key in ("revisions", "layouts", "externals", "types_defined", "helper_types"):
             stored[key] = sorted(set(old[key]) | set(stored[key]))  # type: ignore[arg-type]
     stored["version"] = STATE_VERSION
@@ -1073,6 +1078,22 @@ def _pair_list(value: object) -> List[List[object]]:
 def view_state_found(bv) -> bool:
     """The view holds state of an earlier recovery (under the current key or the first release's key)."""
     return _query(bv, STATE_KEY)[0] or _query(bv, LEGACY_KEY)[0]
+
+
+def _stored_class_count(bv) -> int:
+    """The ``classes`` count of the view's stored state (0 when missing or corrupt)."""
+    try:
+        found, value = _query(bv, STATE_KEY)
+        if not found:
+            found, value = _query(bv, LEGACY_KEY)
+        elif not isinstance(value, dict) or value.get("version") != STATE_VERSION or \
+                isinstance(value.get("version"), bool):
+            return 0
+        count = value.get("classes") if found and isinstance(value, dict) else None
+        return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 0
+    except Exception as exc:  # a corrupt value must never break a command
+        log("debug", f"ignored the stored class count: {exc}")
+        return 0
 
 
 def _load_state(bv) -> Dict[str, list]:

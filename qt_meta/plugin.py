@@ -363,9 +363,12 @@ def find_bindings(task: _Task, analysis: Analysis) -> Tuple[Dict[int, Binding], 
             found.extend(bind_dispatch(cls, cases))
         except Exception as exc:
             adapter.log("debug", f"{cls.name}: qt_static_metacall not read: {exc}")
-    merged, conflicts = merge_bindings(found)
+    merged, conflicts, total = merge_bindings(found)
     for text in conflicts[:20]:
         adapter.log("warn", text)
+    if total > len(conflicts[:20]):
+        adapter.log("warn", f"{total - len(conflicts[:20])} more functions were claimed by two members "
+                            f"({total} conflicts in all); each kept its best claim")
     analysis.signal_sites = {c.function: c.site for c in calls if c.function in merged}
     return merged, notes
 

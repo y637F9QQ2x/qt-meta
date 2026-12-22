@@ -38,7 +38,7 @@ from .errors import AnalysisCancelled, ParseError
 from .getters import DIRECT, decode_getter
 from .memory import MemoryImage
 from .metaobject import (MAX_TOTAL_RELATED, Layout, MetaObjectRecord, ParseCache, ParsedMetaObject,
-                         layouts_for_revision, parse_meta_object, read_related)
+                         layouts_for_revision, parse_meta_object, read_related_partial)
 from .model import QtClass, QtMetadata
 from .resolve import Resolver
 from .scan import MAX_POINTER_SLOTS, find_headers, find_pointer_slots
@@ -211,7 +211,9 @@ class _Search:
 
         An array already followed (records may share one) gives nothing: its
         targets were tried in the same layouts.  The links followed over the
-        whole search are capped at :data:`metaobject.MAX_TOTAL_RELATED`.
+        whole search are capped at :data:`metaobject.MAX_TOTAL_RELATED`.  An
+        array cut short gives the links read before the cut (the resolver
+        notes the cut for the classes it keeps).
         """
         key = (record.related, record.layout)
         if not record.related or key in self.related_seen:
@@ -219,10 +221,7 @@ class _Search:
         self.related_seen.add(key)
         related: Tuple[Tuple[int, int], ...] = ()
         if self.related_left > 0:  # once the allowance is spent, arrays are not even read
-            try:
-                related = read_related(self.image, record)
-            except ParseError:
-                return ()
+            related = read_related_partial(self.image, record)[0]
             if len(related) <= self.related_left:
                 self.related_left -= len(related)
                 return related
@@ -276,7 +275,10 @@ def analyze_image(image: MemoryImage, *, symbols: Optional[SymbolTable] = None,
     """
     symbols = symbols if symbols is not None else SymbolTable()
     search = _Search(image, symbols, options, arch, should_cancel)
-    warnings: List[str] = [f"region {r.name or hex(r.start)} overlaps another and was ignored" for r in image.dropped]
+    cuts = {id(region): cut for region, cut in image.trimmed}
+    warnings: List[str] = [f"region {r.name or hex(r.start)} overlaps another and was ignored" if id(r) not in cuts
+                           else f"region {r.name or hex(r.start)}: its first {cuts[id(r)]} bytes overlap another "
+                           "region and were ignored" for r in image.dropped]
 
     def report(text: str) -> None:
         if progress is not None:
@@ -308,7 +310,7 @@ def analyze_image(image: MemoryImage, *, symbols: Optional[SymbolTable] = None,
     chosen = search.choose()
     if options.follow_links:
         chosen = search.follow(chosen)
-    warnings.extend(search.notes)
+    warnings.extend(search.notes)  # cap and limit notes come before the per-class warnings, which may be many
     search.cache.clear()  # the decoded tables live on in the chosen records
     if len(chosen) > options.max_classes:
         warnings.append(f"{len(chosen)} meta objects were found; only the first {options.max_classes} are kept")
@@ -317,12 +319,14 @@ def analyze_image(image: MemoryImage, *, symbols: Optional[SymbolTable] = None,
     objects = {address: entry[0] for address, entry in chosen.items()}
     resolver = Resolver(image, symbols, objects, arch, options.runtime_links)
     classes = []
+    class_warnings: List[str] = []
     for address in sorted(objects):
         search.check()
         parsed, how = chosen[address]
         classes.append(QtClass(parsed, resolver.superclass(parsed), resolver.related(parsed), how))
-        warnings.extend(f"{parsed.class_name}: {text}" for text in parsed.moc.warnings)
+        class_warnings.extend(f"{parsed.class_name}: {text}" for text in parsed.moc.warnings)
     warnings.extend(resolver.notes)
+    warnings.extend(class_warnings)
     names: Dict[str, int] = {}
     for cls in classes:
         names[cls.name] = names.get(cls.name, 0) + 1

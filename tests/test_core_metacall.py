@@ -82,8 +82,9 @@ def test_merge_bindings():
     high = Binding(0x20, "Counter", "signal", "valueChanged", "high", "activate", methods[0])
     wrong = Binding(0x20, "Counter", "slot", "setValue", "medium", "case 3", methods[3])
     other = Binding(0x30, "Counter", "WRITE accessor", "setValue", "medium", "case", None, counter.moc.properties[0])
-    chosen, conflicts = merge_bindings([medium, full, high, wrong, other])
+    chosen, conflicts, total = merge_bindings([medium, full, high, wrong, other])
     assert chosen[0x10] is full and chosen[0x20] is high and chosen[0x30] is other
+    assert total == 1
     assert conflicts == ["0x20 is claimed as Counter::valueChanged and as Counter::setValue; kept Counter::valueChanged"]
     assert other.describe().startswith("Counter: WRITE accessor of property int value")
     assert Binding(1, "A", "qt_metacall", "qt_metacall", "high", "call").describe() == "A: qt_metacall (call)"
@@ -105,8 +106,9 @@ def test_merge_bindings_caps_and_clips_conflicts():
         bindings.extend([weak, strong] if i % 2 == 0 else [strong, weak])
         best[address] = strong
         names[address] = [f"{clip_name(b.class_name)}::{clip_name(b.member)}" for b in (weak, strong)]
-    chosen, conflicts = merge_bindings(bindings)
+    chosen, conflicts, total = merge_bindings(bindings)
     assert len(conflicts) == metacall.MAX_CONFLICTS
+    assert total == count  # the conflicts past the cap are counted, not dropped silently
     assert len(chosen) == count
     assert all(chosen[address] is strong for address, strong in best.items())
     past_cap = [address for i, address in enumerate(best) if i >= metacall.MAX_CONFLICTS]

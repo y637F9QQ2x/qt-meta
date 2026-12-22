@@ -21,15 +21,17 @@ from __future__ import annotations
 from typing import Dict, List, Mapping, Optional, Tuple
 
 from . import constants as C
-from .errors import ParseError
 from .getters import DIRECT, NULL, decode_getter
 from .memory import MemoryImage
-from .metaobject import MAX_TOTAL_RELATED, Layout, MetaObjectRecord, ParsedMetaObject, read_related
+from .metaobject import MAX_TOTAL_RELATED, Layout, ParsedMetaObject, read_related_partial
 from .model import EXTERNAL, INTERNAL, NONE, RUNTIME, UNKNOWN, ClassRef
 from .symbols import EXTERNAL as SYM_EXTERNAL
 from .symbols import IMPORT_FUNCTION, IMPORT_SLOT, SymbolTable
 
-__all__ = ["Resolver"]
+__all__ = ["MAX_CUT_NOTES", "Resolver"]
+
+#: Related arrays cut short that one resolver names in a note of its own; later ones are counted.
+MAX_CUT_NOTES = 32
 
 
 class Resolver:
@@ -37,7 +39,9 @@ class Resolver:
 
     The related meta objects of one resolver (one analysis) are capped at
     :data:`metaobject.MAX_TOTAL_RELATED` links in all; :attr:`notes` says when
-    the cap cut some off.
+    the cap cut some off, and names the related arrays cut short (no null
+    entry within :data:`metaobject.MAX_RELATED` entries, or the end of the
+    mapped memory), whose links read before the cut are kept.
     """
 
     def __init__(self, image: MemoryImage, symbols: SymbolTable, objects: Mapping[int, ParsedMetaObject],
@@ -52,9 +56,20 @@ class Resolver:
             self.by_name.setdefault(parsed.class_name, parsed)
         self.related_limit = MAX_TOTAL_RELATED
         self.related_left = self.related_limit
-        self.notes: List[str] = []
+        self._notes: List[str] = []
+        self._cap_noted = False
+        self._cut_arrays = 0
         # the links of each related array (by address and layout), resolved once: records may share one
         self._related: Dict[Tuple[int, Layout], Tuple[ClassRef, ...]] = {}
+
+    @property
+    def notes(self) -> List[str]:
+        """The notes of this resolver: the cap, and the related arrays cut short (at least how many)."""
+        notes = list(self._notes)
+        if self._cut_arrays > MAX_CUT_NOTES:
+            notes.append(f"{self._cut_arrays - MAX_CUT_NOTES} more related meta-object arrays were cut short; "
+                         "the links read before each cut were kept")
+        return notes
 
     def _named(self, address: int, via: str) -> Optional[ClassRef]:
         found = self.symbols.meta_class_at(address)
@@ -140,27 +155,37 @@ class Resolver:
             if self.related_left <= 0:
                 self._related_cut()
                 return ()
-            refs = self._related[key] = self._resolve_related(record)
+            refs = self._related[key] = self._resolve_related(parsed)
         if len(refs) > self.related_left:
             refs = refs[:self.related_left]
             self._related_cut()
         self.related_left -= len(refs)
         return refs
 
-    def _resolve_related(self, record: MetaObjectRecord) -> Tuple[ClassRef, ...]:
-        """The links of the related array of ``record``, at most one more than the allowance left.
+    def _resolve_related(self, parsed: ParsedMetaObject) -> Tuple[ClassRef, ...]:
+        """The links of the related array of ``parsed``, at most one more than the allowance left.
 
         One more than the allowance tells :meth:`related` that the array is
         cut; once it is, the allowance is spent, so no later record needs the
-        links that were never resolved.
+        links that were never resolved.  An array cut short keeps the links
+        read before the cut; one that runs off the mapped memory ends with an
+        unknown link marking the unreadable rest.
         """
-        try:
-            pairs = read_related(self.image, record)
-        except ParseError:
-            return (ClassRef(UNKNOWN, "", record.related, "unreadable related meta objects"),)
-        return tuple(self.link(direct, getter) for direct, getter in pairs[:self.related_left + 1])
+        record = parsed.record
+        pairs, problem = read_related_partial(self.image, record)
+        refs = tuple(self.link(direct, getter) for direct, getter in pairs[:self.related_left + 1])
+        if problem is None:
+            return refs
+        self._cut_arrays += 1
+        if self._cut_arrays <= MAX_CUT_NOTES:
+            self._notes.append(f"related meta objects of {parsed.class_name} at {record.related:#x}: at least "
+                               f"{len(pairs)} links, later ones not read ({problem})")
+        if problem.endswith("not mapped"):
+            refs += (ClassRef(UNKNOWN, "", record.related, "unreadable related meta objects"),)
+        return refs
 
     def _related_cut(self) -> None:
-        if not self.notes:
-            self.notes.append(f"related meta objects beyond the first {self.related_limit} links of this analysis "
+        if not self._cap_noted:
+            self._cap_noted = True
+            self._notes.append(f"related meta objects beyond the first {self.related_limit} links of this analysis "
                               "were not resolved")

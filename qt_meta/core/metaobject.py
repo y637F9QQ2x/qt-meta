@@ -38,7 +38,8 @@ _T = TypeVar("_T")
 ParseCache = Dict[tuple, object]
 
 __all__ = ["Layout", "MAX_RELATED", "MAX_TOTAL_RELATED", "MetaObjectRecord", "ParsedMetaObject",
-           "layouts_for_revision", "parse_meta_object", "read_record", "read_related"]
+           "layouts_for_revision", "parse_meta_object", "read_record", "read_related",
+           "read_related_partial"]
 
 #: Hard cap on the related meta objects read from one class.
 MAX_RELATED = 256
@@ -144,20 +145,40 @@ def read_record(image: MemoryImage, address: int, layout: Layout) -> MetaObjectR
     return MetaObjectRecord(address, layout, image.ptrsize, image.ptrs(address, layout.slots))
 
 
-def read_related(image: MemoryImage, record: MetaObjectRecord) -> Tuple[Tuple[int, int], ...]:
-    """The ``(direct, getter)`` pairs of the related meta objects (getter 0 outside the Windows layout)."""
+def read_related_partial(image: MemoryImage,
+                         record: MetaObjectRecord) -> Tuple[Tuple[Tuple[int, int], ...], Optional[str]]:
+    """The ``(direct, getter)`` pairs read before the null entry, and why the read stopped short.
+
+    The reason is ``None`` when the array ends with its null entry.  An
+    array with no null entry within :data:`MAX_RELATED` entries, or one that
+    runs off its region, keeps the pairs read before that point.
+    """
     if not record.related:
-        return ()
+        return (), None
     pair = record.layout is Layout.QT6_INDIRECT
     step = image.ptrsize * (2 if pair else 1)
     out: List[Tuple[int, int]] = []
     for index in range(MAX_RELATED):
-        values = image.ptrs(record.related + index * step, 2 if pair else 1)
+        try:
+            values = image.ptrs(record.related + index * step, 2 if pair else 1)
+        except ParseError:
+            return tuple(out), f"related meta object {index} is not mapped"
         direct, getter = (values[0], values[1]) if pair else (values[0], 0)
         if not direct and not getter:
-            return tuple(out)
+            return tuple(out), None
         out.append((direct, getter))
-    raise ParseError(f"more than {MAX_RELATED} related meta objects", record.related)
+    return tuple(out), f"more than {MAX_RELATED} related meta objects"
+
+
+def read_related(image: MemoryImage, record: MetaObjectRecord) -> Tuple[Tuple[int, int], ...]:
+    """The ``(direct, getter)`` pairs of the related meta objects (getter 0 outside the Windows layout).
+
+    Raises :class:`ParseError` when the array is cut short (see :func:`read_related_partial`).
+    """
+    pairs, problem = read_related_partial(image, record)
+    if problem is not None:
+        raise ParseError(problem, record.related)
+    return pairs
 
 
 @dataclass(frozen=True)

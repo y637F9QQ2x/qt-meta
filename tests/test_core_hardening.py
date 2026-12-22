@@ -834,7 +834,7 @@ def test_the_default_related_cap():
 
 def test_records_with_distinct_related_arrays_are_capped(monkeypatch):
     image, _records = _related_image(400, distinct=True)  # 102,000 links in 400 arrays
-    reads = _counting(monkeypatch, recover, "read_related")
+    reads = _counting(monkeypatch, recover, "read_related_partial")
     links = _counting(monkeypatch, resolve.Resolver, "link")
     _cap_related(monkeypatch, 1000)
     md = analyze_image(image)

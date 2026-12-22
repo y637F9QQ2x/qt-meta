@@ -68,7 +68,13 @@ def test_unreadable_related_array_while_following_links():
     image = builder.image()
     md = analyze_image(image, scan_ranges=[(holder.data, holder.data + 4)])
     assert {c.name for c in md.classes} == {"Holder", "Target"}
-    assert md.by_name["Holder"].related[0].via == "unreadable related meta objects"
+    # the link read before the end of the region is kept, and the unreadable rest is marked and noted
+    related = md.by_name["Holder"].related
+    assert [(r.kind, r.name, r.address) for r in related[:1]] == [("internal", "Target", target.record)]
+    assert [r.via for r in related[1:]] == ["unreadable related meta objects"]
+    related_at = builder.data_base + len(builder.data) - 8
+    assert (f"related meta objects of Holder at {related_at:#x}: at least 1 links, later ones not read "
+            "(related meta object 1 is not mapped)") in md.warnings
     with pytest.raises(AnalysisCancelled):
         calls = []
         analyze_image(image, scan_ranges=[(holder.data, holder.data + 4)],

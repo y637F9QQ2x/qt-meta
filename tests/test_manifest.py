@@ -94,7 +94,7 @@ def test_name_and_description(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.match(version) and SERVER_VERSION_RE.match(version) and len(version) <= 16
-    assert version == "1.0.4"
+    assert version == "1.0.5"
     from qt_meta import __version__
 
     assert __version__ == version
@@ -153,6 +153,7 @@ def test_engineering_configuration():
     for text in ("fail-fast: false", "os: [ubuntu-latest, windows-latest]",
                  '["3.10", "3.11", "3.12", "3.13"]'):
         assert text in ci, text
+    assert "macos" not in ci.lower()  # macOS runners were dropped from the matrix (cancelled jobs, red runs)
     assert "Vector35/plugin_actions@v1" in (workflows / "release.yml").read_text(encoding="utf-8")
 
 

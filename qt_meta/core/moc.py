@@ -409,6 +409,9 @@ class _Parser:
             raise LimitError(f"method with {argc} parameters", self.address)
         if parameters < C.HEADER_SIZE:
             raise ParseError(f"parameter block at {parameters} overlaps the header", self.address)
+        if rev >= 13 and flags & C.METHOD_REVISIONED and parameters - 1 < C.HEADER_SIZE:
+            raise ParseError(f"the revision before the parameter block at {parameters} overlaps the header",
+                             self.address)
         self.charge(1 + 2 * argc + (1 if rev >= 13 and flags & C.METHOD_REVISIONED else 0), "parameter blocks")
         types = self.data.run(parameters, 1 + argc)
         names = self.data.run(parameters + 1 + argc, argc)

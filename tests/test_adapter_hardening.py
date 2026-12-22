@@ -328,3 +328,31 @@ def test_a_run_without_types_keeps_the_types_recorded_before():
     assert view.query_metadata(adapter.STATE_KEY)["types_defined"] == ["QMetaObject"]
     _label(view, md)  # the plugin's own QMetaObject is still recognized
     assert str(view.get_data_var_at(md.find("Counter").address).type) == "struct QMetaObject"
+
+
+def test_a_merged_state_keeps_the_class_count_of_a_larger_earlier_recovery(monkeypatch):
+    view = view_from_fixture(load("qt693-elf-x86_64"))
+    _inputs, md = _analyzed(view)
+    # an earlier full recovery found 9000 classes but stored only the first of them (the list is capped)
+    view.store_metadata(adapter.STATE_KEY, {"version": adapter.STATE_VERSION, "classes": 9000,
+                                            "meta_objects": [[1, "Old"]], "revisions": [13]})
+    _label(view, md, merge_stored=True)
+    stored = view.query_metadata(adapter.STATE_KEY)
+    _assert_clean_state(stored)
+    assert stored["classes"] == 9000 and [1, "Old"] in stored["meta_objects"]
+    # a corrupt or missing count falls back to the classes listed
+    for value in ({"classes": True}, {"classes": -5}, {"classes": "9000"}, {}):
+        view.store_metadata(adapter.STATE_KEY, {"version": adapter.STATE_VERSION, "meta_objects": [[1, "Old"]],
+                                                **value})
+        _label(view, md, merge_stored=True)
+        assert view.query_metadata(adapter.STATE_KEY)["classes"] == len(md.classes) + 1, value
+    # a state of another version counts as empty
+    view.store_metadata(adapter.STATE_KEY, {"version": adapter.STATE_VERSION + 1, "classes": 9000})
+    _label(view, md, merge_stored=True)
+    assert view.query_metadata(adapter.STATE_KEY)["classes"] == len(md.classes)
+    # a capped meta-object list is logged at warn level
+    monkeypatch.setattr(adapter, "MAX_SUMMARY_META_OBJECTS", 1)
+    bn.LOG.clear()
+    _label(view, md)
+    assert any(level == "warn" and f"lists the first 1 of {len(md.classes)} meta objects" in text
+               for level, text, _g in bn.LOG), bn.LOG

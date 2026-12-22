@@ -45,7 +45,8 @@ class MemoryImage:
 
     Overlaps are resolved in address order: a region inside an earlier one is
     dropped, and the overlapping start of a region that extends past an
-    earlier one is cut off.  Both are listed in :attr:`dropped`; empty
+    earlier one is cut off.  Both are listed in :attr:`dropped`; the cut ones
+    are also in :attr:`trimmed` with the number of bytes cut off.  Empty
     regions are ignored.
     """
 
@@ -54,6 +55,7 @@ class MemoryImage:
             raise ParseError(f"unsupported pointer size {ptrsize}")
         kept: List[Region] = []
         dropped: List[Region] = []
+        trimmed: List[Tuple[Region, int]] = []
         for region in sorted((r for r in regions if r.data), key=lambda r: (r.start, -len(r.data))):
             if region.start < 0:
                 dropped.append(region)
@@ -61,6 +63,7 @@ class MemoryImage:
                 dropped.append(region)
                 if region.end > kept[-1].end:
                     cut = kept[-1].end - region.start
+                    trimmed.append((region, cut))
                     kept.append(Region(kept[-1].end, region.data[cut:], region.name, region.readable,
                                        region.writable, region.executable))
             else:
@@ -68,6 +71,7 @@ class MemoryImage:
         self._regions: Tuple[Region, ...] = tuple(kept)
         self._starts = [r.start for r in kept]
         self.dropped: Tuple[Region, ...] = tuple(dropped)
+        self.trimmed: Tuple[Tuple[Region, int], ...] = tuple(trimmed)
         self.ptrsize = ptrsize
         self.big_endian = big_endian
         order = ">" if big_endian else "<"

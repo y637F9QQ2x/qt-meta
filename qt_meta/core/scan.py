@@ -139,14 +139,19 @@ def find_pointer_slots(image: MemoryImage, targets: Iterable[int], ranges: Optio
                 if max_hits is not None and len(hits) >= max_hits:
                     _note(notes, f"the pointer search stopped after {max_hits} matching slots; later slots were "
                                  "not tried")
+                    _note_capped_value(notes, capped_value, max_per_value)
                     return hits
                 hits.append((address, value))
             if not index & 0x3FFFF:
                 _check(should_cancel)
+    _note_capped_value(notes, capped_value, max_per_value)
+    return hits
+
+
+def _note_capped_value(notes: Optional[List[str]], capped_value: bool, max_per_value: int) -> None:
     if capped_value:
         _note(notes, f"some data arrays are referenced by more than {max_per_value} pointer slots; only the "
                      f"first {max_per_value} of each were tried")
-    return hits
 
 
 def _note(notes: Optional[List[str]], text: str) -> None:

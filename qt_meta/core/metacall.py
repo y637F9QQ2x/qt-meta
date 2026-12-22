@@ -215,28 +215,31 @@ def _short_name(binding: Binding) -> str:
     return f"{clip_name(binding.class_name)}::{clip_name(binding.member)}"
 
 
-def merge_bindings(bindings: Iterable[Binding]) -> Tuple[Dict[int, Binding], List[str]]:
+def merge_bindings(bindings: Iterable[Binding]) -> Tuple[Dict[int, Binding], List[str], int]:
     """One binding per function: high confidence first, then the full (not cloned) signature.
 
     A function claimed for two different members keeps the best claim and is
     reported in the returned conflicts: the first :data:`MAX_CONFLICTS`, with
     the names clipped (classes that share one ``qt_static_metacall`` claim each
-    of its functions once per class).
+    of its functions once per class).  The third value counts every conflict,
+    the ones past the cap included.
     """
     chosen: Dict[int, Binding] = {}
     conflicts: List[str] = []
+    total = 0
     for binding in bindings:
         current = chosen.get(binding.address)
         if current is None:
             chosen[binding.address] = binding
             continue
         better = binding if _rank(binding) > _rank(current) else current
-        if (current.class_name, current.member) != (binding.class_name, binding.member) and \
-                len(conflicts) < MAX_CONFLICTS:
-            conflicts.append(f"{binding.address:#x} is claimed as {_short_name(current)} and as "
-                             f"{_short_name(binding)}; kept {_short_name(better)}")
+        if (current.class_name, current.member) != (binding.class_name, binding.member):
+            total += 1
+            if len(conflicts) < MAX_CONFLICTS:
+                conflicts.append(f"{binding.address:#x} is claimed as {_short_name(current)} and as "
+                                 f"{_short_name(binding)}; kept {_short_name(better)}")
         chosen[binding.address] = better
-    return chosen, conflicts
+    return chosen, conflicts, total
 
 
 # --------------------------------------------------------------------------- prototypes
