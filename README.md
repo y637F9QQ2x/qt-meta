@@ -85,7 +85,9 @@ yourself is not retyped.
 ### Export format
 
 Export Metadata... writes one JSON object with `classes`, `string_tables`, `functions` (the
-named functions), `connections` and `warnings`. Each class lists its methods,
+named functions), `connections`, `warnings` and `search` (the counts of the search:
+candidate data arrays, pointer slots, records rejected and classes, and the most common
+reasons a candidate record was rejected). Each class lists its methods,
 constructors, properties, enums and class infos and the addresses of its tables. Names are
 clipped at 1024 characters (with `...`), as in the reports, but no string of the binary is
 lost:
@@ -200,7 +202,7 @@ Under **Settings > Qt Metadata Recovery**:
 | Type methods | `qt_meta.typeMethods` | on | Gives those functions prototypes where the parameter passing is unambiguous. |
 | Connection references | `qt_meta.connectRefs` | on | Comments connect calls and emits and adds the signal-to-slot references. |
 | Show report | `qt_meta.showReport` | on | Shows the Markdown report after recovery. |
-| Maximum classes | `qt_meta.maxClasses` | 50000 | Stops after this many meta objects. |
+| Maximum classes | `qt_meta.maxClasses` | 50000 | Keeps at most this many meta objects (the lowest addresses); the report says how many were left out. |
 | Run automatically | `qt_meta.autoRun` | off | Runs Recover All when the initial analysis of a new binary finishes (binaries without Qt metadata and binaries recovered before are left alone). |
 
 ## Limitations
@@ -216,11 +218,20 @@ Under **Settings > Qt Metadata Recovery**:
 * Pointer-to-member connects and the method switch analysis depend on Binary Ninja's IL and
   on the compiler not inlining the calls.
 * The walk of one `qt_static_metacall` reads at most 300,000 High Level IL instructions; a
-  larger one is read only in part, its later cases stay unnamed, and the log warns about it.
+  larger one is read only in part, its later cases stay unnamed, and the log and the
+  report's warnings say so. The search for the `SIGNAL()`/`SLOT()` arguments of one
+  function's calls reads at most 200,000 instructions; the strings past that point are
+  paired by their position, and the log and the report's warnings say so too.
+* Signal functions are found from their call to `QMetaObject::activate`, which must be
+  named by an import or a symbol. In a statically linked, stripped binary (no PDB, no
+  symbols) it has no name: the signals then stay unnamed, emits are not commented, and
+  the report's warnings say so.
+* The view is read up to 2 GiB; a segment past that is not searched, and the report's
+  warnings name it.
 * In a statically linked binary, a property case that only copies a member (a `MEMBER`
   property of a class type) calls a Qt library function, such as `QString`'s assignment;
   that function can be taken for the accessor. A function claimed for several members keeps
-  one name, and the conflict is logged.
+  one name, the conflict is logged, and the report's warnings count the conflicts.
 
 ## Development
 

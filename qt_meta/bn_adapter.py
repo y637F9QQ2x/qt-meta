@@ -166,14 +166,15 @@ def _read(bv, start: int, length: int, cancelled: Cancelled) -> bytes:
 
 
 def image_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES, *, cancelled: Cancelled = None,
-                    progress: Progress = None) -> MemoryImage:
+                    progress: Progress = None, notes: Optional[List[str]] = None) -> MemoryImage:
     """Read every segment of ``bv`` (the whole view when it has none) into a :class:`MemoryImage`.
 
     Only the file-backed start of a segment is read (its ``data_length``): the
     zero-filled tail of a ``.bss``-like segment holds no moc tables, records or
     pointer slots, and reading it could make a tiny file cost gigabytes.
     ``cancelled`` is polled before each segment and between the chunks of a
-    large one (raising :class:`AnalysisCancelled`); ``progress`` gets a line per segment.
+    large one (raising :class:`AnalysisCancelled`); ``progress`` gets a line per segment.  A segment
+    left out because the view is larger than ``max_bytes`` is logged and noted in ``notes``.
     """
     ptrsize, big_endian = view_arch(bv)
     regions: List[Region] = []
@@ -194,6 +195,9 @@ def image_from_view(bv, max_bytes: int = MAX_IMAGE_BYTES, *, cancelled: Cancelle
             continue
         if total + length > max_bytes:
             log("warn", f"view is larger than {max_bytes:#x} bytes; the segment at {start:#x} is not searched")
+            if notes is not None:
+                notes.append(f"the view is larger than {max_bytes:#x} bytes; the segment at {start:#x} "
+                             f"({length:#x} bytes) was not searched")
             continue
         data = _read(bv, start, length, cancelled)
         total += len(data)
@@ -277,16 +281,18 @@ class ViewInputs:
     options: AnalysisOptions
     arch: Optional[str]
     activate: List[int] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)  # what reading the view left out
 
 
 def view_inputs(bv, *, scan: bool = True, max_classes: int = 50_000, cancelled: Cancelled = None,
                 progress: Progress = None) -> ViewInputs:
     """The core inputs of ``bv`` (``cancelled`` and ``progress``: see :func:`image_from_view` and :func:`view_symbols`)."""
-    image = image_from_view(bv, cancelled=cancelled, progress=progress)
+    notes: List[str] = []
+    image = image_from_view(bv, cancelled=cancelled, progress=progress, notes=notes)
     symbols, activate = view_symbols(bv, cancelled=cancelled, progress=progress)
     options = AnalysisOptions(scan=scan, layouts=layouts_for_format(view_format(bv)), max_classes=max_classes,
                               runtime_links=is_windows(bv))
-    return ViewInputs(image, symbols, scan_ranges(bv), options, arch_name(bv), activate)
+    return ViewInputs(image, symbols, scan_ranges(bv), options, arch_name(bv), activate, notes)
 
 
 # --------------------------------------------------------------------------- IL evidence
@@ -487,7 +493,8 @@ def _callees(body, is_internal: Callable[[int], bool], walk: Optional[_Walk] = N
     return tuple(out)
 
 
-def dispatch_cases(func, is_internal: Callable[[int], bool], *, cancelled: Cancelled = None) -> List[DispatchCase]:
+def dispatch_cases(func, is_internal: Callable[[int], bool], *, cancelled: Cancelled = None,
+                   notes: Optional[List[str]] = None) -> List[DispatchCase]:
     """The switch cases of a ``qt_static_metacall`` (from its High Level IL).
 
     ``_c`` and ``_id`` are the second and third parameters (or variables
@@ -496,7 +503,7 @@ def dispatch_cases(func, is_internal: Callable[[int], bool], *, cancelled: Cance
     with on the way there (``None`` when unknown).  The passes over the IL
     share one allowance of :data:`MAX_DISPATCH_NODES` instructions, and
     ``cancelled`` is polled every :data:`POLL_NODES` of them (raising
-    :class:`AnalysisCancelled`).
+    :class:`AnalysisCancelled`).  A walk cut short is logged and noted in ``notes``.
     """
     hlil = getattr(func, "hlil", None)
     root = getattr(hlil, "root", None) if hlil is not None else None
@@ -542,8 +549,11 @@ def dispatch_cases(func, is_internal: Callable[[int], bool], *, cancelled: Cance
     if walk.stopped:
         start = getattr(func, "start", None)
         where = f" at {start:#x}" if isinstance(start, int) else ""
-        log("warn", f"qt_static_metacall{where}: the walk stopped after {MAX_DISPATCH_NODES} IL instructions; "
-                    "the methods of the cases after that point are not named")
+        text = (f"qt_static_metacall{where}: the walk stopped after {MAX_DISPATCH_NODES} IL instructions; "
+                "the methods of the cases after that point are not named")
+        log("warn", text)
+        if notes is not None:
+            notes.append(text)
     return cases
 
 
@@ -551,12 +561,15 @@ def dispatch_cases(func, is_internal: Callable[[int], bool], *, cancelled: Cance
 MAX_HLIL_NODES = 200_000
 
 
-def _string_arguments(func, wanted: Set[int], references: int) -> List[Tuple[int, int, int]]:
+def _string_arguments(func, wanted: Set[int], references: int,
+                      notes: Optional[List[str]] = None) -> List[Tuple[int, int, int]]:
     """``(call address, parameter index, string address)`` of every string in ``wanted`` that a call in the HLIL
     of ``func`` takes as an argument (empty when the function has no IL).
 
     The walk visits the statements in order and stops once it has found as
-    many string arguments as the function has string ``references``.
+    many string arguments as the function has string ``references``.  A walk
+    that stops at :data:`MAX_HLIL_NODES` before finding them all is logged
+    and noted in ``notes`` (the strings it did not reach are paired by position).
     """
     try:
         hlil = func.hlil
@@ -576,6 +589,15 @@ def _string_arguments(func, wanted: Set[int], references: int) -> List[Tuple[int
                 if value in wanted and isinstance(site, int):
                     out.append((site, position, value))
         stack.extend(reversed(list(_children(instr))))
+    if stack and seen >= MAX_HLIL_NODES and len(out) < references:
+        start = getattr(func, "start", None)
+        where = f" at {start:#x}" if isinstance(start, int) else ""
+        text = (f"the function{where}: the search for SIGNAL()/SLOT() call arguments stopped after "
+                f"{MAX_HLIL_NODES} IL instructions; at least {references - len(out)} string references there are "
+                "paired by position")
+        log("warn", text)
+        if notes is not None:
+            notes.append(text)
     return out
 
 
@@ -596,18 +618,21 @@ def _nearest_reference(found: Sequence[Tuple[int, int]], taken: Set[int], target
 
 
 def string_uses(bv, image: MemoryImage, ranges: Optional[Sequence[Tuple[int, int]]] = None, *,
-                cancelled: Cancelled = None) -> Tuple[List[SignalSlotString], List[StringUse]]:
+                cancelled: Cancelled = None,
+                notes: Optional[List[str]] = None) -> Tuple[List[SignalSlotString], List[StringUse]]:
     """The SIGNAL()/SLOT() strings of the view and the instructions that reference them.
 
     A string the HLIL passes to a call carries that call and its argument
     position, so the core pairs the strings of one ``connect`` exactly
     whatever order the compiler loaded them in; the other references are
-    paired by position.
+    paired by position.  The search's limit notes are logged and added to ``notes``.
     """
-    notes: List[str] = []
-    strings = find_signal_slot_strings(image, ranges, should_cancel=cancelled, notes=notes)
-    for note in notes:
+    found_notes: List[str] = []
+    strings = find_signal_slot_strings(image, ranges, should_cancel=cancelled, notes=found_notes)
+    for note in found_notes:
         log("warn", note)
+    if notes is not None:
+        notes.extend(found_notes)
     by_address = {string.address: string for string in strings}
     refs: Dict[int, List[Tuple[int, int]]] = {}
     functions: Dict[int, object] = {}
@@ -625,7 +650,8 @@ def string_uses(bv, image: MemoryImage, ranges: Optional[Sequence[Tuple[int, int
         taken: Set[int] = set()
         # only a function with a SIGNAL() string and another string can hold a connection worth the IL walk
         pairable = len(found) > 1 and any(by_address[a].code == "2" for _s, a in found)
-        arguments = _string_arguments(functions[start], {a for _s, a in found}, len(found)) if pairable else []
+        arguments = (_string_arguments(functions[start], {a for _s, a in found}, len(found), notes)
+                     if pairable else [])
         for call, position, target in sorted(arguments):
             index = _nearest_reference(found, taken, target, call)
             site = found[index][0] if index is not None else call

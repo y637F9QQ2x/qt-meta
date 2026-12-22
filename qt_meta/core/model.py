@@ -168,6 +168,8 @@ class QtMetadata:
     big_endian: bool
     warnings: Tuple[str, ...] = ()
     stats: Tuple[Tuple[str, int], ...] = ()
+    #: The most common reasons the search rejected a candidate record, ``(reason, count)``, most common first.
+    rejections: Tuple[Tuple[str, int], ...] = ()
 
     def __iter__(self) -> Iterator[QtClass]:
         return iter(self.classes)

@@ -9,6 +9,7 @@ one task runs per view at a time.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import json
 import threading
@@ -37,6 +38,10 @@ SETTINGS_GROUP = "qt_meta"
 CACHE_KEY = "qt_meta.analysis"
 #: Seconds between two cancellation checks while Binary Ninja's analysis is awaited.
 ANALYSIS_POLL_SECONDS = 0.1
+#: Warnings a recovery writes to the log (the report lists more, the export all of them).
+MAX_LOGGED_WARNINGS = 50
+NO_ACTIVATE_NOTE = ("QMetaObject::activate was not found (no import or symbol names it); the signal functions are "
+                    "not named and emits are not commented")
 
 _REGISTERED = False
 _RUNNING: Set[object] = set()
@@ -101,7 +106,8 @@ SETTINGS: Tuple[Tuple[str, dict], ...] = (
         "default": 50000,
         "minValue": 1,
         "maxValue": 1000000,
-        "description": "Stop after this many meta objects.",
+        "description": ("Keep at most this many meta objects (the lowest addresses); the report says how many "
+                        "were left out."),
     }),
     ("autoRun", {
         "title": "Run automatically",
@@ -215,6 +221,18 @@ class Analysis:
     connections_done: bool = False
     inputs: Optional[adapter.ViewInputs] = None
     signal_sites: Dict[int, int] = field(default_factory=dict)
+    #: What reading the view and its IL left out (limits the core does not see); shown with the warnings.
+    notes: List[str] = field(default_factory=list)
+
+    def note(self, text: str) -> None:
+        if text not in self.notes:
+            self.notes.append(text)
+
+    def reported(self) -> QtMetadata:
+        """The metadata with :attr:`notes` ahead of its warnings, for the report and the export."""
+        if not self.notes:
+            return self.md
+        return dataclasses.replace(self.md, warnings=tuple(self.notes) + tuple(self.md.warnings))
 
 
 def cached_analysis(bv) -> Optional[Analysis]:
@@ -309,22 +327,25 @@ class _Task(bn.BackgroundTaskThread):
             resolver = Resolver(inputs.image, inputs.symbols, {c.address: c.parsed for c in md.classes}, inputs.arch,
                                 inputs.options.runtime_links)
             md = adapter.resolve_runtime_links(self.bv, md, resolver, cancelled=self._cancelled)
-        return _cache(self.bv, Analysis(md, inputs=inputs))
+        return _cache(self.bv, Analysis(md, inputs=inputs, notes=list(inputs.notes)))
 
 
 def _inputs(task: _Task, analysis: Analysis) -> adapter.ViewInputs:
     if analysis.inputs is None:
         analysis.inputs = adapter.view_inputs(task.bv, cancelled=task._cancelled, progress=task._progress)
+        for text in analysis.inputs.notes:
+            analysis.note(text)
     return analysis.inputs
 
 
-def _dispatch_cases(task: _Task, address: int, internal) -> Optional[List[DispatchCase]]:
+def _dispatch_cases(task: _Task, address: int, internal,
+                    notes: Optional[List[str]] = None) -> Optional[List[DispatchCase]]:
     """The switch cases of the ``qt_static_metacall`` at ``address`` (``None`` when it cannot be read)."""
     func = task.bv.get_function_at(address)
     if func is None:
         return None
     try:
-        return adapter.dispatch_cases(func, internal, cancelled=task._cancelled)
+        return adapter.dispatch_cases(func, internal, cancelled=task._cancelled, notes=notes)
     except AnalysisCancelled:
         raise
     except Exception as exc:  # an IL the adapter cannot read: the functions stay unnamed
@@ -336,11 +357,16 @@ def find_bindings(task: _Task, analysis: Analysis) -> Tuple[Dict[int, Binding], 
     """Signal functions (activate calls) and dispatched functions (qt_static_metacall switches).
 
     A ``qt_static_metacall`` that several meta objects point to is read once;
-    cancellation is checked before every class.
+    cancellation is checked before every class.  Limits met on the way (no
+    ``QMetaObject::activate`` while classes declare signals, a walk cut
+    short, functions claimed twice) are added to the analysis notes.
     """
     bv = task.bv
     md = analysis.md
     inputs = _inputs(task, analysis)
+    if not inputs.activate and any(cls.moc.signals for cls in md.classes):
+        adapter.log("warn", NO_ACTIVATE_NOTE)
+        analysis.note(NO_ACTIVATE_NOTE)
     task._progress("Finding signal functions")
     calls = adapter.activate_calls(bv, inputs.activate, progress=task._progress, cancelled=task._cancelled)
     signal_bindings, notes = bind_signals(calls, md.by_address)
@@ -355,7 +381,10 @@ def find_bindings(task: _Task, analysis: Analysis) -> Tuple[Dict[int, Binding], 
         if not cls.static_metacall:
             continue
         if cls.static_metacall not in read:
-            read[cls.static_metacall] = _dispatch_cases(task, cls.static_metacall, internal)
+            walk_notes: List[str] = []
+            read[cls.static_metacall] = _dispatch_cases(task, cls.static_metacall, internal, walk_notes)
+            for text in walk_notes:
+                analysis.note(text)
         cases = read[cls.static_metacall]
         if cases is None:
             continue
@@ -369,6 +398,9 @@ def find_bindings(task: _Task, analysis: Analysis) -> Tuple[Dict[int, Binding], 
     if total > len(conflicts[:20]):
         adapter.log("warn", f"{total - len(conflicts[:20])} more functions were claimed by two members "
                             f"({total} conflicts in all); each kept its best claim")
+    if total:
+        analysis.note(f"{total} functions were claimed by two members; each kept its best claim (the log lists "
+                      f"the first {min(total, 20)})")
     analysis.signal_sites = {c.function: c.site for c in calls if c.function in merged}
     return merged, notes
 
@@ -379,7 +411,11 @@ def find_connections(task: _Task, analysis: Analysis, functions: Dict[Tuple[str,
     md = analysis.md
     inputs = _inputs(task, analysis)
     task._progress("Finding SIGNAL()/SLOT() strings")
-    _strings, uses = adapter.string_uses(bv, inputs.image, inputs.scan_ranges, cancelled=task._cancelled)
+    string_notes: List[str] = []
+    _strings, uses = adapter.string_uses(bv, inputs.image, inputs.scan_ranges, cancelled=task._cancelled,
+                                         notes=string_notes)
+    for text in string_notes:
+        analysis.note(text)
     # 32-bit x86 pushes the arguments right to left: the slot string is referenced before the signal string
     sender_first = not (inputs.image.ptrsize == 4 and inputs.arch == "x86")
     task._progress("Matching SIGNAL()/SLOT() strings")
@@ -458,8 +494,12 @@ class RecoverTask(_Task):
             applied = summary.rows()
             adapter.log("info", f"{name}: {len(md.classes)} Qt classes; " +
                         ", ".join(f"{label.split(' (')[0].lower()} {value}" for label, value in applied if value != "0"))
-        for warning in md.warnings[:50]:
+        for warning in md.warnings[:MAX_LOGGED_WARNINGS]:
             adapter.log("warn", warning)
+        if len(md.warnings) > MAX_LOGGED_WARNINGS:
+            adapter.log("warn", f"{len(md.warnings) - MAX_LOGGED_WARNINGS} more warnings are not logged; the report "
+                                "lists them (the export has all of them)")
+        md = analysis.reported()
         if report and (md.classes or not self.quiet):
             title = _view_title(self.bv)
             adapter.show_report(self.bv, title, metadata_markdown(md, title, applied=applied,
@@ -537,7 +577,7 @@ class ExportTask(_Task):
         if not md.classes:
             _notify(f"No Qt meta objects were found in {_file_name(self.bv)}; nothing was exported.", level="warn")
             return
-        data = metadata_export(md, bindings=analysis.bindings.values(), edges=analysis.edges,
+        data = metadata_export(analysis.reported(), bindings=analysis.bindings.values(), edges=analysis.edges,
                                tool_version=__version__)
         target = Path(self.path)
         try:
@@ -570,12 +610,12 @@ class ParseHereTask(_Task):
         except ParseError as exc:
             _notify(f"No Qt meta object at {self.address:#x}: {exc}", level="warn")
             return
-        md = QtMetadata((cls,), inputs.image.ptrsize, inputs.image.big_endian, cls.moc.warnings)
+        md = QtMetadata((cls,), inputs.image.ptrsize, inputs.image.big_endian,
+                        tuple(inputs.notes) + tuple(cls.moc.warnings))
         summary = adapter.apply_metadata(self.bv, md, self.options.apply_options("label"), merge_stored=True)
         if cached is not None and cls.address not in cached.md.by_address:
             merged = tuple(sorted(cached.md.classes + (cls,), key=lambda c: c.address))
-            cached.md = QtMetadata(merged, cached.md.ptrsize, cached.md.big_endian, cached.md.warnings,
-                                   cached.md.stats)
+            cached.md = dataclasses.replace(cached.md, classes=merged)
         title = f"{_view_title(self.bv)} meta object at {self.address:#x}"
         adapter.show_report(self.bv, title, metadata_markdown(md, title, applied=summary.rows()),
                             metadata_plaintext(md, title, applied=summary.rows()))

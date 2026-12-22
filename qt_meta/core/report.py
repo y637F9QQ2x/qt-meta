@@ -525,6 +525,21 @@ def _cell(text: object) -> str:
     return str(text).replace("|", "\\|").replace("\n", " ")
 
 
+#: Rejection reasons the report lists for an empty result (the export has every one the analysis kept).
+MAX_REPORT_REASONS = 5
+_SEARCH_COUNTS = ("candidate data arrays", "pointer slots", "records rejected")
+
+
+def _search_text(md: QtMetadata) -> str:
+    """The search counts of ``md`` in one line (empty when the analysis kept none)."""
+    stats = dict(md.stats)
+    return ", ".join(f"{stats[name]} {name}" for name in _SEARCH_COUNTS if name in stats)
+
+
+def _reason_lines(md: QtMetadata) -> List[str]:
+    return [f"{text} ({count})" for text, count in md.rejections[:MAX_REPORT_REASONS]]
+
+
 def _summary_rows(md: QtMetadata) -> List[Tuple[str, str]]:
     kinds: Dict[str, int] = {}
     for cls in md.classes:
@@ -537,10 +552,14 @@ def _summary_rows(md: QtMetadata) -> List[Tuple[str, str]]:
     slots = sum(len(c.moc.slots) for c in md.classes)
     invokables = sum(len(c.moc.invokables) for c in md.classes)
     props = sum(len(c.moc.properties) for c in md.classes)
-    return [("Classes", f"{len(md.classes)}" + (f" ({detail})" if detail else "")),
+    rows = [("Classes", f"{len(md.classes)}" + (f" ({detail})" if detail else "")),
             ("moc revision", revisions), ("Meta object layout", layouts),
             ("External base classes", ", ".join(clip_name(name) for name in md.external_bases) or "-"),
             ("Signals / slots / invokables / properties", f"{signals} / {slots} / {invokables} / {props}")]
+    search = _search_text(md)
+    if search:
+        rows.append(("Search", search))
+    return rows
 
 
 def metadata_markdown(md: QtMetadata, title: str, *, applied: Sequence[Tuple[str, str]] = (),
@@ -555,6 +574,13 @@ def metadata_markdown(md: QtMetadata, title: str, *, applied: Sequence[Tuple[str
         out.add("No Qt meta objects were found: the binary has no moc-generated metadata that the search "
                 "could validate (it may not use Qt's meta-object system, or keep its data in an unusual "
                 "layout; try *Parse Meta Object Here* on a known staticMetaObject).")
+        search = _search_text(md)
+        if search:
+            out.add("", f"Search: {_cell(search)}.")
+        reasons = _reason_lines(md)
+        if reasons:
+            out.add("", "Most common reasons a candidate was rejected:", "")
+            out.extend(f"- {_cell(line)}" for line in reasons)
         out.extend(_warnings_md(md))
         return out.text("", REPORT_TRUNCATED)
     out.add("| | |", "|---|---|")
@@ -620,6 +646,13 @@ def metadata_plaintext(md: QtMetadata, title: str, *, applied: Sequence[Tuple[st
     out.add(title, "=" * len(title))
     if not md.classes:
         out.add("No Qt meta objects were found.")
+        search = _search_text(md)
+        if search:
+            out.add(f"Search: {search}.")
+        reasons = _reason_lines(md)
+        if reasons:
+            out.add("Most common reasons a candidate was rejected:")
+            out.extend(f"  {line}" for line in reasons)
     else:
         out.extend(f"{k}: {v}" for k, v in _summary_rows(md))
     if applied:
@@ -766,7 +799,15 @@ def metadata_export(md: QtMetadata, *, bindings: Iterable[Binding] = (), edges: 
                          "slot_candidates": [r.short_label for r in e.slots], "slot_candidate_count": e.slot_total,
                          "location": e.location} for e in edges],
         "warnings": list(md.warnings),
+        "search": _search_json(md),
     }
+
+
+def _search_json(md: QtMetadata) -> Dict[str, object]:
+    """The search counts (``stats`` names with underscores) and the most common rejection reasons."""
+    out: Dict[str, object] = {name.replace(" ", "_"): value for name, value in md.stats}
+    out["rejection_reasons"] = [{"reason": text, "count": count} for text, count in md.rejections]
+    return out
 
 
 def metadata_summary(md: QtMetadata) -> Dict[str, object]:

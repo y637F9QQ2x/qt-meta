@@ -102,6 +102,47 @@ def test_no_dangerous_code(path):
             assert not {a.name for a in node.names} & FORBIDDEN_TYPING
         if isinstance(node, ast.Name):
             assert node.id not in {"ExceptionGroup", "BaseExceptionGroup"}
+    assert not os_call_violations(tree), f"{path.name}: {os_call_violations(tree)}"
+
+
+OS_FORBIDDEN = {"system", "popen", "startfile", "fork", "forkpty", "remove", "unlink"}
+
+
+def _os_forbidden(name):
+    return name in OS_FORBIDDEN or name.startswith(("exec", "spawn"))
+
+
+def os_call_violations(tree):
+    """Forbidden ``os`` functions reached through ``from os import ...`` or an ``import os as X`` alias."""
+    found = []
+    aliases = {"os"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            aliases.update(a.asname for a in node.names if a.name == "os" and a.asname)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == "os":
+            found.extend(f"from os import {a.name}" for a in node.names if a.name == "*" or _os_forbidden(a.name))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in aliases \
+                and _os_forbidden(node.attr):
+            found.append(f"{node.value.id}.{node.attr}")
+    return found
+
+
+@pytest.mark.parametrize("source", [
+    "from os import system\nsystem('x')\n",
+    "from os import unlink as u\n",
+    "from os import execv\n",
+    "from os import *\n",
+    "import os as o\no.system('x')\n",
+    "import os as o\nf = o.spawnl\n",
+    "import os\nos.remove('x')\n",
+])
+def test_os_call_check_catches_indirect_forms(source):
+    assert os_call_violations(ast.parse(source))
+
+
+def test_os_call_check_allows_harmless_os_use():
+    assert not os_call_violations(ast.parse("import os as o\nfrom os import path, environ\no.path.join('a')\n"))
 
 
 def test_core_has_no_module_level_mutable_state():

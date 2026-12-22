@@ -26,6 +26,7 @@ VALID_TYPES = {"core", "ui", "architecture", "binaryview", "helper", "sync"}
 FORBIDDEN_NAME_WORDS = ("binary ninja", "binaryninja", "binja", "plugin", "extension")
 VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)(\.(0|[1-9]\d*))?$")
 SERVER_VERSION_RE = re.compile(r"^v?(\d+)([.-](\d+))?([.-](\d+))?$")
+INSTALL_TEXT = "Install via the Extension Manager (Plugins > Manage Extensions)."
 MIT_TEXT = """MIT License
 
 Copyright (c) 2026 Kazuma Matsumoto
@@ -61,6 +62,14 @@ def manifest():
     return json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"), object_pairs_hook=_no_duplicates)
 
 
+def test_plugin_json_is_canonical(manifest):
+    """plugin.json is written as json.dumps(indent=2, ensure_ascii=False) plus one LF, byte for byte."""
+    raw = (ROOT / "plugin.json").read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf")
+    expected = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
+    assert raw.decode("utf-8") == expected
+
+
 def test_required_keys_and_types(manifest):
     for key, kind in REQUIRED.items():
         assert key in manifest, key
@@ -75,6 +84,8 @@ def test_metadata_values(manifest):
     assert manifest["platforms"] == ["Darwin", "Linux", "Windows"]
     assert set(manifest["installinstructions"]) == set(manifest["platforms"])
     assert all(isinstance(v, str) and v for v in manifest["installinstructions"].values())
+    for platform in ("Darwin", "Linux", "Windows"):
+        assert manifest["installinstructions"][platform] == INSTALL_TEXT, platform
     assert manifest["dependencies"] == {}
     long = manifest["longdescription"]
     assert "## Features" in long and "## Usage" in long and "Plugins > Qt Metadata Recovery" in long

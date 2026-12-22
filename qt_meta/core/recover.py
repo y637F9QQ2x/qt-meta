@@ -29,6 +29,7 @@ the layout most other classes of the binary use.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -53,6 +54,19 @@ ALL_LAYOUTS: Tuple[Layout, ...] = (Layout.QT5, Layout.QT6, Layout.QT6_INDIRECT)
 #: or two, because the header search finds nearly every class; the cap keeps a crafted chain of
 #: classes reachable only through subclass links from forcing one scan per class.
 MAX_LINK_ROUNDS = 64
+#: Distinct rejection reasons the search counts (later new reasons are counted under OTHER_REASON).
+MAX_REASON_KINDS = 64
+#: Rejection reasons kept in the result (the most common first).
+MAX_REASONS_KEPT = 10
+OTHER_REASON = "other reasons"
+MAX_REASON_CHARS = 120
+_REASON_VALUES = re.compile(r"'[^']*'|\"[^\"]*\"|0x[0-9a-fA-F]+|\d+")
+
+
+def rejection_reason(message: str) -> str:
+    """``message`` with its numbers and quoted names replaced by ``N``, so the same check groups together."""
+    text = _REASON_VALUES.sub("N", message[:4 * MAX_REASON_CHARS])
+    return text if len(text) <= MAX_REASON_CHARS else text[:MAX_REASON_CHARS - 3] + "..."
 BUDGET_NOTE = ("the analysis stopped decoding meta objects after its work budget was spent; later candidates "
                "were not decoded")
 
@@ -101,6 +115,7 @@ class _Search:
         self.candidates: Dict[int, List[Tuple[ParsedMetaObject, str]]] = {}
         self.order: List[int] = []
         self.rejected = 0
+        self.reasons: Dict[str, int] = {}  # bounded: at most MAX_REASON_KINDS keys plus OTHER_REASON
         self.cache: ParseCache = {}
         self.notes: List[str] = []
         self.budget = WorkBudget()
@@ -124,8 +139,9 @@ class _Search:
             try:
                 parsed = parse_meta_object(self.image, address, layout, allow_newer=self.options.allow_newer,
                                            cache=self.cache, budget=self.budget)
-            except ParseError:
+            except ParseError as exc:
                 self.rejected += 1
+                self.count_reason(exc.message)
                 if self.budget.spent is not None and not self.budget_noted:
                     self.budget_noted = True
                     self.notes.append(BUDGET_NOTE)
@@ -133,6 +149,15 @@ class _Search:
             if parsed.record.data not in self.candidates:
                 self.order.append(parsed.record.data)
             self.candidates.setdefault(parsed.record.data, []).append((parsed, how))
+
+    def count_reason(self, message: str) -> None:
+        message = rejection_reason(message)
+        key = message if message in self.reasons or len(self.reasons) < MAX_REASON_KINDS else OTHER_REASON
+        self.reasons[key] = self.reasons.get(key, 0) + 1
+
+    def top_reasons(self) -> Tuple[Tuple[str, int], ...]:
+        ranked = sorted(self.reasons.items(), key=lambda item: (-item[1], item[0]))
+        return tuple(ranked[:MAX_REASONS_KEPT])
 
     def score(self, parsed: ParsedMetaObject, majority: Optional[Layout]) -> Tuple[int, int, int]:
         """Evidence for a candidate; ties go to the layout most records use, then to the direct layouts."""
@@ -334,7 +359,7 @@ def analyze_image(image: MemoryImage, *, symbols: Optional[SymbolTable] = None,
                     if count > 1)
     stats = (("candidate data arrays", len(headers)), ("pointer slots", len(hits)),
              ("records rejected", search.rejected), ("classes", len(classes)))
-    return QtMetadata(tuple(classes), image.ptrsize, image.big_endian, tuple(warnings), stats)
+    return QtMetadata(tuple(classes), image.ptrsize, image.big_endian, tuple(warnings), stats, search.top_reasons())
 
 
 def parse_class_at(image: MemoryImage, address: int, *, symbols: Optional[SymbolTable] = None,
