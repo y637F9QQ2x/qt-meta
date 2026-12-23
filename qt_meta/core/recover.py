@@ -60,12 +60,19 @@ MAX_REASON_KINDS = 64
 MAX_REASONS_KEPT = 10
 OTHER_REASON = "other reasons"
 MAX_REASON_CHARS = 120
-_REASON_VALUES = re.compile(r"'[^']*'|\"[^\"]*\"|0x[0-9a-fA-F]+|\d+")
+#: Characters of a rejection message normalized (a longer message is cut; a quote left open there counts as a value).
+MAX_REASON_INPUT = 4096
+#: Quoted values (``repr`` escapes included, an unterminated quote runs to the end), hex and decimal numbers.
+_REASON_VALUES = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|0x[0-9a-fA-F]+|\d+|['\"].*", re.S)
 
 
 def rejection_reason(message: str) -> str:
-    """``message`` with its numbers and quoted names replaced by ``N``, so the same check groups together."""
-    text = _REASON_VALUES.sub("N", message[:4 * MAX_REASON_CHARS])
+    """``message`` with its numbers and quoted names replaced by ``N``, so the same check groups together.
+
+    The values are replaced before the text is clipped, so a long quoted name
+    is replaced whole instead of being cut open.
+    """
+    text = _REASON_VALUES.sub("N", message[:MAX_REASON_INPUT])
     return text if len(text) <= MAX_REASON_CHARS else text[:MAX_REASON_CHARS - 3] + "..."
 BUDGET_NOTE = ("the analysis stopped decoding meta objects after its work budget was spent; later candidates "
                "were not decoded")
@@ -141,7 +148,7 @@ class _Search:
                                            cache=self.cache, budget=self.budget)
             except ParseError as exc:
                 self.rejected += 1
-                self.count_reason(exc.message)
+                self.count_reason(exc.reason)
                 if self.budget.spent is not None and not self.budget_noted:
                     self.budget_noted = True
                     self.notes.append(BUDGET_NOTE)

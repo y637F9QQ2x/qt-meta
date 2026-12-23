@@ -323,3 +323,169 @@ def test_maximum_classes_description_matches_its_behaviour():
     readme = (plugin.Path(plugin.__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
     assert "Keeps at most this many meta objects (the lowest addresses)" in readme
     assert "Stops after this many meta objects" not in readme
+
+
+# --------------------------------------------------------------------------- regressions: notes, reasons, counts
+
+
+def test_a_missing_activate_note_is_dropped_when_a_later_run_finds_activate(monkeypatch):
+    view, _where = qt_view()
+    with monkeypatch.context() as patch:
+        patch.setattr(adapter, "is_activate_symbol", lambda name: False)
+        assert plugin.recover_all(view).completed
+    assert plugin.NO_ACTIVATE_NOTE in plugin.cached_analysis(view).notes
+    assert plugin.recover_all(view).completed
+    assert plugin.NO_ACTIVATE_NOTE not in plugin.cached_analysis(view).notes
+    assert plugin.NO_ACTIVATE_NOTE not in bn.REPORTS[-1][2] and plugin.NO_ACTIVATE_NOTE not in bn.REPORTS[-1][3]
+
+
+def test_each_run_keeps_only_its_own_conflict_and_string_notes(monkeypatch):
+    view, _where = qt_view()
+    task = plugin.RecoverTask(view, "connections")
+    analysis = task._analysis(task.options)
+    analysis.note("a view note")
+    original = adapter.string_uses
+    run = {"total": 3}
+
+    def merge(found):
+        return {}, ["a conflict"], run["total"]
+
+    def uses(*args, notes=None, **kwargs):
+        notes.append(f"string note {run['total']}")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(plugin, "merge_bindings", merge)
+    monkeypatch.setattr(adapter, "string_uses", uses)
+    for total in (3, 5):
+        run["total"] = total
+        plugin.find_bindings(task, analysis)
+        plugin.find_connections(task, analysis, {})
+    conflicts = [n for n in analysis.notes if "claimed by two members" in n]
+    assert len(conflicts) == 1 and conflicts[0].startswith("5 functions")
+    assert "string note 5" in analysis.notes and "string note 3" not in analysis.notes
+    assert "a view note" in analysis.notes  # what reading the view found is not a pass's note
+    run["total"] = 0
+    plugin.find_bindings(task, analysis)
+    assert not any("claimed by two members" in n for n in analysis.notes)
+    assert "string note 5" in analysis.notes  # a methods-only run leaves the connection notes alone
+
+
+def test_a_note_two_passes_added_stays_while_one_of_them_still_adds_it():
+    analysis = plugin.Analysis(QtMetadata((), 8, False))
+    analysis.note("shared", "bindings")
+    analysis.note("shared", "connections")
+    analysis.begin_pass("bindings")
+    assert analysis.notes == ["shared"]
+    analysis.begin_pass("connections")
+    assert analysis.notes == []
+
+
+def test_class_names_with_quotes_or_great_length_group_as_one_reason():
+    names = ["a'b\"c", "x'y", 'p"q', "z" * 600, "'" * 3 + "\\" + '"' * 2, "\u00e9\u00e8 'k'"]
+    reasons = {rejection_reason(f"class name {name!r} is not a C++ name") for name in names}
+    assert reasons == {"class name N is not a C++ name"}
+    assert rejection_reason("name 'unterminated") == "name N"
+    assert rejection_reason("x" * 1000).endswith("...")
+
+
+def test_the_search_counts_bad_class_names_as_one_reason():
+    builder = ImageBuilder()
+    for name in ("a'b\"c", "x'y", 'p"q', "z " * 300):
+        builder.add_class(FClass(name, slots=[FMethod("run")]), 12)
+    md = analyze_image(builder.image(), options=AnalysisOptions(follow_links=False))
+    kinds = [text for text, _count in md.rejections if text.startswith("class name")]
+    assert kinds == ["class name is not a C++ name"]
+    assert dict(md.rejections)[kinds[0]] >= 4
+
+
+def test_a_parse_error_keeps_its_reason_through_the_parse_cache():
+    from qt_meta.core.errors import LimitError, ParseError
+    from qt_meta.core.metaobject import _cached
+
+    def fail():
+        raise LimitError("too many 'x'", 0x10, reason="too many")
+
+    cache = {}
+    for _ in range(2):
+        with pytest.raises(LimitError) as info:
+            _cached(cache, ("k",), fail)
+        assert info.value.reason == "too many" and info.value.message == "too many 'x'"
+    assert ParseError("plain", 4).reason == "plain"
+
+
+def test_export_search_classes_follows_a_class_parse_here_added(tmp_path):
+    view, where = qt_view()
+    one = plugin.Options(max_classes=1, show_report=False)
+    assert plugin._launch(view, lambda: plugin.RecoverTask(view, "report", one)).completed
+    cached = plugin.cached_analysis(view)
+    assert len(cached.md.classes) == 1
+    missing = [c for c in (where["counter"], where["display"]) if c.record not in cached.md.by_address]
+    assert plugin.parse_here(view, missing[0].record).completed
+    target = tmp_path / "out.json"
+    assert plugin._launch(view, lambda: plugin.ExportTask(view, str(target), one)).completed
+    data = json.loads(target.read_text(encoding="utf-8"))
+    assert len(data["classes"]) == 2 and data["search"]["classes"] == 2
+    stale = QtMetadata(cached.md.classes, 8, False, (), (("classes", 7),))
+    assert metadata_export(stale)["search"]["classes"] == len(cached.md.classes)
+
+
+def test_many_adapter_notes_leave_the_class_limit_in_the_report(monkeypatch):
+    original = adapter.view_inputs
+
+    def inputs(*args, **kwargs):
+        made = original(*args, **kwargs)
+        made.notes.extend(f"the segment at {n:#x} was not searched" for n in range(300))
+        return made
+
+    monkeypatch.setattr(adapter, "view_inputs", inputs)
+    view, _where = qt_view()
+    one = plugin.Options(max_classes=1)
+    assert plugin._launch(view, lambda: plugin.RecoverTask(view, "report", one)).completed
+    limit = "2 meta objects were found; only the first 1 are kept"
+    assert limit in bn.REPORTS[-1][2] and limit in bn.REPORTS[-1][3]
+    notes = plugin.cached_analysis(view).notes
+    assert len([n for n in notes if "was not searched" in n]) == plugin.MAX_NOTES_PER_KIND
+    assert any(n.startswith(f"{300 - plugin.MAX_NOTES_PER_KIND} more") for n in notes)
+
+
+def test_many_walk_notes_are_counted_in_one_line(monkeypatch):
+    view, _where = qt_view()
+    task = plugin.RecoverTask(view, "methods")
+    analysis = task._analysis(task.options)
+    calls = []
+
+    def cases(func, internal, *, cancelled=None, notes=None):
+        calls.append(func)
+        notes.extend(f"qt_static_metacall at {func.start:#x}: cut {n}" for n in range(10))
+        return []
+
+    monkeypatch.setattr(adapter, "dispatch_cases", cases)
+    plugin.find_bindings(task, analysis)
+    walks = [n for n in analysis.notes if n.startswith("qt_static_metacall at")]
+    assert len(calls) == 2 and len(walks) == plugin.MAX_NOTES_PER_KIND
+    assert any(n.startswith(f"{20 - plugin.MAX_NOTES_PER_KIND} more") and "the log lists them" in n
+               for n in analysis.notes)
+
+
+def _overflow_line(view, options, count):
+    task = plugin.RecoverTask(view, "all", options)
+    analysis = task._analysis(task.options)
+    many = tuple(f"warning {n}" for n in range(count))
+    analysis.md = QtMetadata(analysis.md.classes, analysis.md.ptrsize, analysis.md.big_endian, many)
+    bn.LOG.clear()
+    task._recover(analysis)
+    return [t for level, t, _g in bn.LOG if level == "warn" and "more warnings are not logged" in t]
+
+
+def test_the_log_overflow_line_names_where_the_warnings_are(monkeypatch):
+    from qt_meta.core.report import MAX_REPORT_WARNINGS
+
+    view, _where = qt_view()
+    shown = plugin.Options()
+    lines = _overflow_line(view, shown, plugin.MAX_LOGGED_WARNINGS + 7)
+    assert lines == ["7 more warnings are not logged; the report lists them (the export has all of them)"]
+    lines = _overflow_line(view, plugin.Options(show_report=False), plugin.MAX_LOGGED_WARNINGS + 7)
+    assert lines == ["7 more warnings are not logged; the export has all of them"]
+    lines = _overflow_line(view, shown, MAX_REPORT_WARNINGS + 1)
+    assert lines == [f"{MAX_REPORT_WARNINGS + 1 - plugin.MAX_LOGGED_WARNINGS} more warnings are not logged; the "
+                     "export has all of them"]

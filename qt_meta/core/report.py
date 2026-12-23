@@ -806,6 +806,8 @@ def metadata_export(md: QtMetadata, *, bindings: Iterable[Binding] = (), edges: 
 def _search_json(md: QtMetadata) -> Dict[str, object]:
     """The search counts (``stats`` names with underscores) and the most common rejection reasons."""
     out: Dict[str, object] = {name.replace(" ", "_"): value for name, value in md.stats}
+    if "classes" in out:  # classes merged later (Parse Meta Object Here) are counted too
+        out["classes"] = len(md.classes)
     out["rejection_reasons"] = [{"reason": text, "count": count} for text, count in md.rejections]
     return out
 

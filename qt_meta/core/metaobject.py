@@ -204,6 +204,7 @@ class _Failure:
     kind: type
     message: str
     offset: Optional[int]
+    reason: str
 
 
 def _cached(cache: Optional[ParseCache], key: tuple, compute: Callable[[], _T]) -> _T:
@@ -214,10 +215,10 @@ def _cached(cache: Optional[ParseCache], key: tuple, compute: Callable[[], _T]) 
         try:
             cache[key] = compute()
         except ParseError as exc:
-            cache[key] = _Failure(type(exc), exc.message, exc.offset)
+            cache[key] = _Failure(type(exc), exc.message, exc.offset, exc.reason)
     value = cache[key]
     if isinstance(value, _Failure):
-        raise value.kind(value.message, value.offset)
+        raise value.kind(value.message, value.offset, reason=value.reason)
     return value  # type: ignore[return-value]
 
 
@@ -266,5 +267,6 @@ def parse_meta_object(image: MemoryImage, address: int, layout: Layout, *, stric
                   lambda: parse_moc_data(image, record.data, strings, strict=strict, allow_newer=allow_newer,
                                          budget=budget))
     if strict and not _CLASS_NAME.fullmatch(moc.class_name):
-        raise ParseError(f"class name {moc.class_name!r} is not a C++ name", address)
+        raise ParseError(f"class name {moc.class_name!r} is not a C++ name", address,
+                         reason="class name is not a C++ name")
     return ParsedMetaObject(record, strings, moc)
