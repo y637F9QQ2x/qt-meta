@@ -32,7 +32,7 @@ public Q_SLOTS:
 };
 ```
 
-*(An excerpt of Show Class Declarations on a stripped 64-bit Windows binary of the test program in `tests/fixtures/`.)*
+*(An excerpt of Show Class Declarations on a stripped 64-bit Windows build of the test program (source in `tests/fixtures/`).)*
 
 ## The Qt meta-object system
 
@@ -97,9 +97,9 @@ lost:
   strings into every class, as `strings`; read them from `string_tables` instead.
 * Class infos are written in full, such as the `D-Bus Introspection` XML of a D-Bus adaptor
   (several KiB), with `name_index` and `value_index`, the positions of their two strings in
-  the class's string table. One export writes at most 16 MiB of class info text in full;
-  past that, a text over 1024 characters is clipped like a name and marked
-  `"clipped": true`, and its full text is still in `string_tables`.
+  the class's string table. Texts over 1024 characters are written in full while their
+  total in one export stays within 16 MiB; one that would go past that is clipped like a
+  name and marked `"clipped": true`, and its full text is still in `string_tables`.
 
 ## How the meta objects are found
 
@@ -237,7 +237,7 @@ Under **Settings > Qt Metadata Recovery**:
   that function can be taken for the accessor. A function claimed for several members keeps
   one name, and the conflict is logged.
 
-The report's warnings record each of these cuts when it happens: the decode caps, a partly
+The report's warnings record these limits when they are reached: the decode caps, a partly
 read `qt_static_metacall` or call search, an unnamed `QMetaObject::activate`, a segment past
 2 GiB (by name) and the number of naming conflicts.
 
