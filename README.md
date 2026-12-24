@@ -32,7 +32,8 @@ public Q_SLOTS:
 };
 ```
 
-*(An excerpt of Show Class Declarations on a stripped 64-bit Windows build of the test program (source in `tests/fixtures/`).)*
+*(An excerpt of Show Class Declarations on a stripped 64-bit Windows build of the test
+program, whose source is in `tests/fixtures/`.)*
 
 ## The Qt meta-object system
 
@@ -168,8 +169,8 @@ trivially copyable and so are passed through a pointer (`QString`, `QVariant`, `
 value in registers or on the stack, leave the method named but untyped. So do class
 parameters of 32-bit MSVC builds, which copy a class passed by value into the argument
 area, and flag types declared with `Q_DECLARE_FLAGS`: `QFlags<Enum>` is a class, which MSVC
-returns through a hidden pointer. Moc revision 7 does not record which flags are such types,
-so a method using any flag type of a revision 7 class stays untyped.
+returns through a hidden pointer. Revision 7 of moc does not record which flags are such
+types, so a method using any flag type of a revision 7 class stays untyped.
 
 Class return values use the hidden result pointer of the C++ ABI. It comes after `this` for
 MSVC and before it for the Itanium ABI of GCC and Clang, MinGW builds of Windows programs
@@ -182,7 +183,7 @@ A `SIGNAL()` string and a `SLOT()` string passed to one call, such as `"2valueCh
 and `"1show(int)"`, are one `connect`. The strings are paired by the call that takes them
 and their position in its argument list (the signal comes first), read from the High Level
 IL, so the order the compiler loads them in does not matter. Where the IL does not show the
-call, a SIGNAL() string is paired with the next string of the same function in argument
+call, a `SIGNAL()` string is paired with the next string of the same function in argument
 order (32-bit x86 pushes the arguments right to left, so the slot string comes first in the
 code there). The signatures are matched against every recovered class, ignoring what Qt's
 normalization ignores, such as `const &` and integer typedefs. The connect site gets a
